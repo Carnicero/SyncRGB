@@ -153,17 +153,7 @@ fn capture_loop(
         }
     };
 
-    let mut extractor = ColorExtractor::new(
-        config.effective_lamps(),
-        config.capture.sample_width,
-        config.sync.gamma,
-        config.sync.saturation,
-        config.sync.light_compression,
-        config.sync.smoothing,
-        config.sync.reverse,
-        config.sync.edge_number,
-        config.sync.edge_leds(),
-    );
+    let mut extractor = ColorExtractor::new(config.extract_settings());
 
     log::info!("캡처 스레드 시작 ({}fps, {}x{})", config.capture.fps, capturer.width, capturer.height);
     let mut local_version = 0u32;
@@ -187,11 +177,7 @@ fn capture_loop(
             frame_interval = Duration::from_millis(1000 / c.capture.fps as u64);
             turn_off_on_black = c.app.turn_off_on_black;
             black_threshold_frames = c.capture.fps;
-            extractor.update_config(
-                c.effective_lamps(), c.sync.gamma, c.sync.saturation,
-                c.sync.light_compression, c.sync.smoothing, c.sync.reverse, c.sync.edge_number,
-                c.sync.edge_leds(),
-            );
+            extractor.update_settings(c.extract_settings());
         }
 
         if !active.load(Ordering::Relaxed) {

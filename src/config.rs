@@ -53,6 +53,77 @@ pub struct SyncConfig {
     pub leds_right: u32,
     #[serde(default)]
     pub leds_bottom: u32,
+
+    // ── Capture area / mapping ──
+    /// Part of the screen to analyse.
+    #[serde(default)]
+    pub capture_area: CaptureArea,
+    /// Custom area margins, % of the screen (used with capture_area = custom).
+    #[serde(default)]
+    pub area_margin_left: f32,
+    #[serde(default)]
+    pub area_margin_top: f32,
+    #[serde(default)]
+    pub area_margin_right: f32,
+    #[serde(default)]
+    pub area_margin_bottom: f32,
+    /// Detect letterbox / pillarbox bars automatically (experimental).
+    #[serde(default)]
+    pub auto_black_bars: bool,
+    /// How the area is turned into LED colors.
+    #[serde(default)]
+    pub mapping: MappingMode,
+    /// Edges mode: how far in each LED looks, % of the area's smaller side.
+    #[serde(default = "default_depth")]
+    pub depth: f32,
+    /// Radial mode: region shape.
+    #[serde(default)]
+    pub region_shape: RegionShape,
+    /// Radial mode, custom shape: aspect ratio width : height.
+    #[serde(default = "default_aspect_w")]
+    pub region_aspect_w: f32,
+    #[serde(default = "default_aspect_h")]
+    pub region_aspect_h: f32,
+    /// Radial mode: region size, % of the largest that fits.
+    #[serde(default = "default_region_size")]
+    pub region_size: f32,
+    /// Radial mode: band each LED reads, % of the region radius (from its border inwards).
+    #[serde(default = "default_radial_band")]
+    pub radial_band: f32,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureArea {
+    #[default]
+    Full,
+    Ratio16x9,
+    Ratio21x9,
+    Ratio32x9,
+    Ratio4x3,
+    Custom,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingMode {
+    #[default]
+    Edges,
+    Radial,
+    Average,
+    Dominant,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionShape {
+    #[default]
+    Circle,
+    Square,
+    Ratio4x3,
+    Ratio16x9,
+    Ratio21x9,
+    Custom,
 }
 
 /// LED 동작 모드
@@ -89,6 +160,7 @@ pub enum Language {
     Auto,
     En,
     Ko,
+    Pt,
 }
 
 impl Default for Language {
@@ -188,6 +260,11 @@ fn default_gamma() -> f32 { 1.0 }
 fn default_saturation() -> f32 { 1.0 }
 fn default_true() -> bool { true }
 fn default_edge_number() -> u8 { 3 }
+fn default_depth() -> f32 { 8.0 }
+fn default_aspect_w() -> f32 { 16.0 }
+fn default_aspect_h() -> f32 { 9.0 }
+fn default_region_size() -> f32 { 60.0 }
+fn default_radial_band() -> f32 { 35.0 }
 fn default_255() -> u8 { 255 }
 fn default_50() -> u8 { 50 }
 fn default_audio_gain() -> f32 { 1.0 }
@@ -200,6 +277,35 @@ impl SyncConfig {
             top: self.leds_top,
             right: self.leds_right,
             bottom: if self.edge_number >= 4 { self.leds_bottom } else { 0 },
+        }
+    }
+
+    pub fn area(&self) -> crate::color::extractor::Area {
+        use crate::color::extractor::Area;
+        match self.capture_area {
+            CaptureArea::Full => Area::Full,
+            CaptureArea::Ratio16x9 => Area::Aspect(16.0 / 9.0),
+            CaptureArea::Ratio21x9 => Area::Aspect(21.0 / 9.0),
+            CaptureArea::Ratio32x9 => Area::Aspect(32.0 / 9.0),
+            CaptureArea::Ratio4x3 => Area::Aspect(4.0 / 3.0),
+            CaptureArea::Custom => Area::Margins {
+                l: self.area_margin_left / 100.0,
+                t: self.area_margin_top / 100.0,
+                r: self.area_margin_right / 100.0,
+                b: self.area_margin_bottom / 100.0,
+            },
+        }
+    }
+
+    pub fn shape(&self) -> crate::color::extractor::Shape {
+        use crate::color::extractor::Shape;
+        match self.region_shape {
+            RegionShape::Circle => Shape::Circle,
+            RegionShape::Square => Shape::Rect(1.0),
+            RegionShape::Ratio4x3 => Shape::Rect(4.0 / 3.0),
+            RegionShape::Ratio16x9 => Shape::Rect(16.0 / 9.0),
+            RegionShape::Ratio21x9 => Shape::Rect(21.0 / 9.0),
+            RegionShape::Custom => Shape::Rect(self.region_aspect_w.max(0.1) / self.region_aspect_h.max(0.1)),
         }
     }
 
@@ -220,6 +326,31 @@ impl Config {
             self.sync.edge_leds().total().min(254)
         } else {
             self.device.lamps_amount
+        }
+    }
+
+    /// Settings for the screen -> LED color extractor.
+    pub fn extract_settings(&self) -> crate::color::extractor::ExtractSettings {
+        use crate::color::extractor::{ExtractSettings, Mapping};
+        let s = &self.sync;
+        ExtractSettings {
+            lamp_count: self.effective_lamps(),
+            edge_number: s.edge_number,
+            reverse: s.reverse,
+            edges: s.edge_leds(),
+            smoothing: s.smoothing,
+            area: s.area(),
+            auto_bars: s.auto_black_bars,
+            mapping: match s.mapping {
+                MappingMode::Edges => Mapping::Edges,
+                MappingMode::Radial => Mapping::Radial,
+                MappingMode::Average => Mapping::Average,
+                MappingMode::Dominant => Mapping::Dominant,
+            },
+            depth: (s.depth / 100.0).clamp(0.005, 0.5),
+            shape: s.shape(),
+            region_size: (s.region_size / 100.0).clamp(0.05, 1.0),
+            radial_band: (s.radial_band / 100.0).clamp(0.02, 1.0),
         }
     }
 
@@ -314,6 +445,19 @@ impl Default for Config {
                 leds_top: 0,
                 leds_right: 0,
                 leds_bottom: 0,
+                capture_area: CaptureArea::Full,
+                area_margin_left: 0.0,
+                area_margin_top: 0.0,
+                area_margin_right: 0.0,
+                area_margin_bottom: 0.0,
+                auto_black_bars: false,
+                mapping: MappingMode::Edges,
+                depth: default_depth(),
+                region_shape: RegionShape::Circle,
+                region_aspect_w: default_aspect_w(),
+                region_aspect_h: default_aspect_h(),
+                region_size: default_region_size(),
+                radial_band: default_radial_band(),
             },
             effect: EffectConfig::default(),
             app: AppConfig::default(),

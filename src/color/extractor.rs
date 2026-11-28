@@ -1,99 +1,29 @@
-/// 화면 가장자리에서 LED 색상 추출 — SyncLight 호환 파이프라인
+/// Screen -> LED color extraction.
 ///
-/// 처리 흐름:
-/// 1. 화면을 cols×rows 그리드로 나눠 각 셀 평균 색상 계산
-/// 2. 가장자리 셀 추출 (상/우/하/좌)
-/// 3. LED 개수에 맞게 보간하여 매핑
-/// 4. 방향 반전
-/// 5. 시간축 스무딩 (최근 N 프레임 평균)
-/// 6. 채도 부스트 (HSL 기반)
-/// 7. 광량 압축 (R+G+B > 255 → 정규화)
+/// Pipeline per frame:
+/// 1. Capture area: the part of the screen to analyse (full screen, a
+///    centered aspect-ratio preset such as 16:9 on a 21:9 monitor, or custom
+///    margins).
+/// 2. Optional automatic black-bar detection inside that area (letterbox /
+///    pillarbox), with hysteresis so dark scenes and fades don't make it jump.
+/// 3. Mapping the area to LEDs:
+///    - Edges:   each LED averages a strip of the area's border, `depth` deep.
+///    - Radial:  a centered region (circle / rectangle); each LED reads the
+///               band of that region lying in its own direction from the center.
+///    - Average: one average color for the whole strip.
+///    - Dominant: the most prominent vivid color, for the whole strip
+///               (histogram; the heaviest of the modes).
+/// 4. Temporal smoothing (average of the last N frames).
+///
+/// Sampling is sparse (a fixed number of points per LED / region), so the cost
+/// does not grow with the size of the areas.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
-/// 그리드 셀 색상
-#[derive(Clone, Copy, Debug)]
-struct Rgb {
-    r: u8,
-    g: u8,
-    b: u8,
-}
+pub type Color = (u8, u8, u8);
 
-impl Rgb {
-    fn is_black(&self, threshold: u8) -> bool {
-        self.r < threshold && self.g < threshold && self.b < threshold
-    }
-}
-
-/// 화면 비율에 따른 그리드 크기 결정 (SyncLight: getAspectRatio)
-fn aspect_grid(width: u32, height: u32) -> (u32, u32) {
-    let ratio = (width as f32 / height as f32 * 10.0).floor() / 10.0;
-    let r_16_9 = (16.0_f32 / 9.0 * 10.0).floor() / 10.0;
-    let r_16_10 = (16.0_f32 / 10.0 * 10.0).floor() / 10.0;
-    let r_21_9 = (21.0_f32 / 9.0 * 10.0).floor() / 10.0;
-    let r_4_3 = (4.0_f32 / 3.0 * 10.0).floor() / 10.0;
-
-    if (ratio - r_16_9).abs() < 0.05 || (ratio - r_21_9).abs() < 0.05 {
-        (16, 9)
-    } else if (ratio - r_16_10).abs() < 0.05 {
-        (8, 5)
-    } else if (ratio - r_4_3).abs() < 0.05 {
-        (4, 3)
-    } else {
-        (16, 9) // 기본값
-    }
-}
-
-/// BGRA 프레임을 cols×rows 그리드로 나눠 각 셀 평균 색상 계산
-fn capture_grid(data: &[u8], pitch: u32, width: u32, height: u32, cols: u32, rows: u32) -> Vec<Rgb> {
-    let cell_w = width / cols;
-    let cell_h = height / rows;
-    let step = 4u32.max(cell_w / 8).max(cell_h / 8); // 다운샘플링
-
-    let mut grid = Vec::with_capacity((cols * rows) as usize);
-
-    for row in 0..rows {
-        for col in 0..cols {
-            let x0 = col * cell_w;
-            let y0 = row * cell_h;
-            let x1 = ((col + 1) * cell_w).min(width);
-            let y1 = ((row + 1) * cell_h).min(height);
-
-            let mut r_sum = 0u64;
-            let mut g_sum = 0u64;
-            let mut b_sum = 0u64;
-            let mut count = 0u64;
-
-            let mut y = y0;
-            while y < y1 {
-                let mut x = x0;
-                while x < x1 {
-                    let offset = (y * pitch + x * 4) as usize;
-                    if offset + 2 < data.len() {
-                        b_sum += data[offset] as u64;
-                        g_sum += data[offset + 1] as u64;
-                        r_sum += data[offset + 2] as u64;
-                        count += 1;
-                    }
-                    x += step;
-                }
-                y += step;
-            }
-
-            if count > 0 {
-                grid.push(Rgb {
-                    r: (r_sum / count) as u8,
-                    g: (g_sum / count) as u8,
-                    b: (b_sum / count) as u8,
-                });
-            } else {
-                grid.push(Rgb { r: 0, g: 0, b: 0 });
-            }
-        }
-    }
-
-    grid
-}
+// ───────────────────────── settings ─────────────────────────
 
 /// LED count per strip edge. Order: left, top, right, bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -110,14 +40,76 @@ impl EdgeLeds {
     }
 }
 
+/// Which part of the screen to analyse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Area {
+    Full,
+    /// Largest centered rectangle with this aspect ratio (width / height).
+    Aspect(f32),
+    /// Margins as fractions of the screen (left, top, right, bottom).
+    Margins { l: f32, t: f32, r: f32, b: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mapping {
+    Edges,
+    Radial,
+    Average,
+    Dominant,
+}
+
+/// Region shape for the radial mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    Circle,
+    /// Rectangle with this aspect ratio (width / height); 1.0 = square.
+    Rect(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtractSettings {
+    pub lamp_count: u32,
+    pub edge_number: u8,
+    pub reverse: bool,
+    pub edges: EdgeLeds,
+    pub smoothing: bool,
+    pub area: Area,
+    pub auto_bars: bool,
+    pub mapping: Mapping,
+    /// Edges mode: strip depth as a fraction of the area's smaller side.
+    pub depth: f32,
+    pub shape: Shape,
+    /// Radial mode: region size as a fraction of the largest that fits.
+    pub region_size: f32,
+    /// Radial mode: band read by each LED, as a fraction of the region
+    /// radius, measured inward from the region border (1.0 = up to center).
+    pub radial_band: f32,
+}
+
+impl Default for ExtractSettings {
+    fn default() -> Self {
+        Self {
+            lamp_count: 65,
+            edge_number: 3,
+            reverse: false,
+            edges: EdgeLeds::default(),
+            smoothing: true,
+            area: Area::Full,
+            auto_bars: false,
+            mapping: Mapping::Edges,
+            depth: 0.08,
+            shape: Shape::Circle,
+            region_size: 0.6,
+            radial_band: 0.35,
+        }
+    }
+}
+
 /// Resolve the per-edge LED counts.
 /// - If the user set explicit counts (any non-zero), they are used as-is
 ///   (bottom is ignored in 3-edge mode).
 /// - Otherwise `lamp_count` is split in proportion to the screen's physical
 ///   edge lengths (width for top/bottom, height for the sides).
-///   The old code split it by *grid cells* (16x9 even on 21:9 screens),
-///   which gave the sides too many LEDs on ultrawide monitors and pushed
-///   colors around the corners.
 pub fn resolve_edges(requested: EdgeLeds, lamp_count: u32, edge_number: u8, width: u32, height: u32) -> EdgeLeds {
     let four = edge_number >= 4;
     let mut req = requested;
@@ -139,233 +131,577 @@ pub fn resolve_edges(requested: EdgeLeds, lamp_count: u32, edge_number: u8, widt
     EdgeLeds { left: side, top, right: side, bottom }
 }
 
-/// Resample one edge (list of cells) to `n` LEDs, by cell center.
-fn resample(cells: &[Rgb], n: u32) -> Vec<Rgb> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if cells.is_empty() {
-        return vec![Rgb { r: 0, g: 0, b: 0 }; n as usize];
-    }
-    let src = cells.len() as f32;
-    (0..n)
-        .map(|i| {
-            let idx = ((i as f32 + 0.5) * src / n as f32) as usize;
-            cells[idx.min(cells.len() - 1)]
-        })
-        .collect()
+// ───────────────────────── geometry ─────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
 }
 
-/// Pick the outermost line of cells; if it is all black (letterbox /
-/// pillarbox), use the next line inward. Previously only top/bottom had
-/// this fallback.
-fn pick_line(outer: Vec<Rgb>, inner: Vec<Rgb>, threshold: u8) -> Vec<Rgb> {
-    if outer.iter().all(|c| c.is_black(threshold)) { inner } else { outer }
+impl Rect {
+    pub fn w(&self) -> f32 { self.x1 - self.x0 }
+    pub fn h(&self) -> f32 { self.y1 - self.y0 }
+    pub fn cx(&self) -> f32 { (self.x0 + self.x1) * 0.5 }
+    pub fn cy(&self) -> f32 { (self.y0 + self.y1) * 0.5 }
 }
 
-/// Extract the colors for each LED in physical strip order.
-///
-/// Edges are read in screen coordinates:
-///   top / bottom: left -> right, left / right: top -> bottom.
-///
-/// Strip order:
+/// Largest centered rectangle of aspect `a` (w/h) inside `r`.
+pub fn fit_aspect(r: Rect, a: f32) -> Rect {
+    let a = a.max(0.05);
+    let (w, h) = if r.w() / r.h() > a { (r.h() * a, r.h()) } else { (r.w(), r.w() / a) };
+    Rect { x0: r.cx() - w / 2.0, y0: r.cy() - h / 2.0, x1: r.cx() + w / 2.0, y1: r.cy() + h / 2.0 }
+}
+
+/// The capture area in pixels (also used by the GUI preview, with any size).
+pub fn area_rect(area: Area, width: f32, height: f32) -> Rect {
+    let full = Rect { x0: 0.0, y0: 0.0, x1: width, y1: height };
+    match area {
+        Area::Full => full,
+        Area::Aspect(a) => fit_aspect(full, a),
+        Area::Margins { l, t, r, b } => {
+            let c = |v: f32| v.clamp(0.0, 0.45);
+            Rect { x0: c(l) * width, y0: c(t) * height, x1: width - c(r) * width, y1: height - c(b) * height }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side { Left, Top, Right, Bottom }
+
+/// One LED's place on the area border: side and span [t0, t1] along it, in
+/// screen order (top/bottom: left->right, left/right: top->bottom).
+#[derive(Clone, Copy, Debug)]
+struct Slot { side: Side, t0: f32, t1: f32 }
+
+/// LED slots in physical strip order.
 ///   normal  (starts bottom-left, clockwise):
 ///       left (bottom->top), top (left->right), right (top->bottom), [bottom (right->left)]
 ///   reverse (starts bottom-right, counter-clockwise):
 ///       right (bottom->top), top (right->left), left (top->bottom), [bottom (left->right)]
-///
-/// BUG FIXED: the original reverse branch also reversed the left edge,
-/// so the whole left side came out upside down in "Right -> Left" mode.
-fn extract_led_colors(grid: &[Rgb], cols: u32, rows: u32, edges: EdgeLeds, edge_number: u8, reverse: bool) -> Vec<Rgb> {
-    let th = 10u8;
-    let cell = |c: u32, r: u32| grid[(r * cols + c) as usize];
-    let row = |r: u32| -> Vec<Rgb> { (0..cols).map(|c| cell(c, r)).collect() };
-    let col = |c: u32| -> Vec<Rgb> { (0..rows).map(|r| cell(c, r)).collect() };
-
-    let top = pick_line(row(0), row(1u32.min(rows - 1)), th);
-    let bottom = pick_line(row(rows - 1), row(rows.saturating_sub(2)), th);
-    let left = pick_line(col(0), col(1u32.min(cols - 1)), th);
-    let right = pick_line(col(cols - 1), col(cols.saturating_sub(2)), th);
-
-    let mut top = resample(&top, edges.top);
-    let mut bottom = resample(&bottom, edges.bottom);
-    let mut left = resample(&left, edges.left);
-    let mut right = resample(&right, edges.right);
-
-    let mut out = Vec::with_capacity(edges.total() as usize);
+fn led_slots(e: EdgeLeds, edge_number: u8, reverse: bool) -> Vec<Slot> {
+    let side = |s: Side, n: u32, backwards: bool| -> Vec<Slot> {
+        let mut v: Vec<Slot> = (0..n)
+            .map(|k| Slot { side: s, t0: k as f32 / n as f32, t1: (k + 1) as f32 / n as f32 })
+            .collect();
+        if backwards { v.reverse(); }
+        v
+    };
+    let four = edge_number >= 4;
+    let mut out = Vec::new();
     if !reverse {
-        left.reverse();
-        out.extend(left);
-        out.extend(top);
-        out.extend(right);
-        if edge_number >= 4 {
-            bottom.reverse();
-            out.extend(bottom);
-        }
+        out.extend(side(Side::Left, e.left, true));
+        out.extend(side(Side::Top, e.top, false));
+        out.extend(side(Side::Right, e.right, false));
+        if four { out.extend(side(Side::Bottom, e.bottom, true)); }
     } else {
-        right.reverse();
-        out.extend(right);
-        top.reverse();
-        out.extend(top);
-        out.extend(left); // already top -> bottom
-        if edge_number >= 4 {
-            out.extend(bottom); // already left -> right
-        }
+        out.extend(side(Side::Right, e.right, true));
+        out.extend(side(Side::Top, e.top, true));
+        out.extend(side(Side::Left, e.left, false));
+        if four { out.extend(side(Side::Bottom, e.bottom, false)); }
     }
     out
 }
 
-/// 색상 추출기 — SyncLight 호환
-pub struct ColorExtractor {
-    cols: u32,
-    rows: u32,
-    lamp_count: u32,
-    gamma: f32,
-    saturation: f32,
-    light_compression: bool,
-    reverse: bool,
-    edge_number: u8,
-    edges_requested: EdgeLeds,
-    edges: EdgeLeds,
-    frame_size: (u32, u32),
-    history: VecDeque<Vec<(u8, u8, u8)>>,
-    smoothing: bool,
+/// Point on the border of `r` for side `s` at position `t`.
+fn border_point(r: Rect, s: Side, t: f32) -> (f32, f32) {
+    match s {
+        Side::Top => (r.x0 + t * r.w(), r.y0),
+        Side::Bottom => (r.x0 + t * r.w(), r.y1),
+        Side::Left => (r.x0, r.y0 + t * r.h()),
+        Side::Right => (r.x1, r.y0 + t * r.h()),
+    }
 }
+
+// ───────────────────────── sampling ─────────────────────────
+
+struct Frame<'a> {
+    data: &'a [u8],
+    pitch: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Frame<'_> {
+    #[inline]
+    fn px(&self, x: f32, y: f32) -> Color {
+        let xi = (x.max(0.0) as u32).min(self.w.saturating_sub(1));
+        let yi = (y.max(0.0) as u32).min(self.h.saturating_sub(1));
+        let o = (yi * self.pitch + xi * 4) as usize;
+        if o + 2 < self.data.len() {
+            (self.data[o + 2], self.data[o + 1], self.data[o]) // BGRA
+        } else {
+            (0, 0, 0)
+        }
+    }
+
+    /// Sum over an n x m grid of points inside `r` (sums and count).
+    fn sum(&self, r: Rect, n: u32, m: u32) -> (u32, u32, u32, u32) {
+        let (mut rs, mut gs, mut bs) = (0u32, 0u32, 0u32);
+        for j in 0..m {
+            let y = r.y0 + (j as f32 + 0.5) * r.h() / m as f32;
+            for i in 0..n {
+                let x = r.x0 + (i as f32 + 0.5) * r.w() / n as f32;
+                let (cr, cg, cb) = self.px(x, y);
+                rs += cr as u32;
+                gs += cg as u32;
+                bs += cb as u32;
+            }
+        }
+        (rs, gs, bs, n * m)
+    }
+
+    fn avg_color(&self, r: Rect, n: u32, m: u32) -> Color {
+        let (rs, gs, bs, c) = self.sum(r, n, m);
+        ((rs / c) as u8, (gs / c) as u8, (bs / c) as u8)
+    }
+}
+
+fn samples_for(len: f32) -> u32 {
+    // ~1 point per 6 px, between 2 and 8 per axis.
+    ((len / 6.0) as u32).clamp(2, 8)
+}
+
+fn map_edges(f: &Frame, area: Rect, slots: &[Slot], depth: f32) -> Vec<Color> {
+    let d = (depth.clamp(0.005, 0.5) * area.w().min(area.h())).max(1.0);
+    slots
+        .iter()
+        .map(|s| {
+            let r = match s.side {
+                Side::Top => Rect { x0: area.x0 + s.t0 * area.w(), x1: area.x0 + s.t1 * area.w(), y0: area.y0, y1: area.y0 + d },
+                Side::Bottom => Rect { x0: area.x0 + s.t0 * area.w(), x1: area.x0 + s.t1 * area.w(), y0: area.y1 - d, y1: area.y1 },
+                Side::Left => Rect { x0: area.x0, x1: area.x0 + d, y0: area.y0 + s.t0 * area.h(), y1: area.y0 + s.t1 * area.h() },
+                Side::Right => Rect { x0: area.x1 - d, x1: area.x1, y0: area.y0 + s.t0 * area.h(), y1: area.y0 + s.t1 * area.h() },
+            };
+            f.avg_color(r, samples_for(r.w()), samples_for(r.h()))
+        })
+        .collect()
+}
+
+/// Half-width and half-height of the radial region (centered in the area).
+pub fn radial_region(area: Rect, shape: Shape, size: f32) -> (f32, f32) {
+    let size = size.clamp(0.05, 1.0);
+    match shape {
+        Shape::Circle => {
+            let r = area.w().min(area.h()) * 0.5 * size;
+            (r, r)
+        }
+        Shape::Rect(a) => {
+            let fit = fit_aspect(area, a);
+            (fit.w() * 0.5 * size, fit.h() * 0.5 * size)
+        }
+    }
+}
+
+fn map_radial(f: &Frame, area: Rect, slots: &[Slot], shape: Shape, size: f32, band: f32) -> Vec<Color> {
+    let (cx, cy) = (area.cx(), area.cy());
+    let (hw, hh) = radial_region(area, shape, size);
+    let band = band.clamp(0.02, 1.0);
+
+    // Scale k such that center + k * (dx, dy) lies on the region border.
+    let reach = |dx: f32, dy: f32| -> f32 {
+        match shape {
+            Shape::Circle => hw / (dx * dx + dy * dy).sqrt().max(1e-3),
+            Shape::Rect(_) => {
+                let sx = if dx.abs() > 1e-3 { hw / dx.abs() } else { f32::MAX };
+                let sy = if dy.abs() > 1e-3 { hh / dy.abs() } else { f32::MAX };
+                sx.min(sy)
+            }
+        }
+    };
+
+    const ANG: usize = 3; // directions per LED (across its span)
+    const RAD: usize = 5; // radii along the band
+    const BOX: f32 = 3.0; // half-size of the small box around each point
+    slots
+        .iter()
+        .map(|s| {
+            let (mut rs, mut gs, mut bs, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for a in 0..ANG {
+                let t = s.t0 + (a as f32 + 0.5) / ANG as f32 * (s.t1 - s.t0);
+                let (px, py) = border_point(area, s.side, t);
+                let (dx, dy) = (px - cx, py - cy);
+                let k = reach(dx, dy);
+                for r in 0..RAD {
+                    // from the region border inwards, over `band` of the way to the center
+                    let u = 1.0 - band * (r as f32 + 0.5) / RAD as f32;
+                    let (x, y) = (cx + dx * k * u, cy + dy * k * u);
+                    let (r2, g2, b2, c2) = f.sum(Rect { x0: x - BOX, y0: y - BOX, x1: x + BOX, y1: y + BOX }, 3, 3);
+                    rs += r2;
+                    gs += g2;
+                    bs += b2;
+                    n += c2;
+                }
+            }
+            ((rs / n) as u8, (gs / n) as u8, (bs / n) as u8)
+        })
+        .collect()
+}
+
+fn map_average(f: &Frame, area: Rect, n_leds: usize) -> Vec<Color> {
+    vec![f.avg_color(area, 64, 36); n_leds]
+}
+
+/// Most prominent vivid color: 4-bit-per-channel histogram over a sample
+/// grid, weighted towards saturated and bright pixels so a few vivid
+/// elements beat large grey/black areas; on greyscale content it falls back
+/// to plain dominance.
+fn map_dominant(f: &Frame, area: Rect, n_leds: usize) -> Vec<Color> {
+    const GX: u32 = 128;
+    const GY: u32 = 72;
+    let mut weight = vec![0f32; 4096];
+    let mut sums = vec![(0u32, 0u32, 0u32, 0u32); 4096];
+    for j in 0..GY {
+        let y = area.y0 + (j as f32 + 0.5) * area.h() / GY as f32;
+        for i in 0..GX {
+            let x = area.x0 + (i as f32 + 0.5) * area.w() / GX as f32;
+            let (r, g, b) = f.px(x, y);
+            let mx = r.max(g).max(b) as f32 / 255.0;
+            let mn = r.min(g).min(b) as f32 / 255.0;
+            let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+            let w = 0.02 + sat * sat * mx;
+            let bin = ((r as usize >> 4) << 8) | ((g as usize >> 4) << 4) | (b as usize >> 4);
+            weight[bin] += w;
+            let s = &mut sums[bin];
+            s.0 += r as u32;
+            s.1 += g as u32;
+            s.2 += b as u32;
+            s.3 += 1;
+        }
+    }
+    let best = (0..4096).max_by(|&a, &b| weight[a].total_cmp(&weight[b])).unwrap_or(0);
+    let s = sums[best];
+    let c = if s.3 > 0 { ((s.0 / s.3) as u8, (s.1 / s.3) as u8, (s.2 / s.3) as u8) } else { (0, 0, 0) };
+    vec![c; n_leds]
+}
+
+// ───────────────────── black-bar detection ─────────────────────
+
+/// Detects letterbox / pillarbox bars inside the capture area.
+/// Bars are treated symmetrically (the smaller of the two sides wins), so
+/// subtitles or an OSD in one bar only make the detection more conservative.
+struct BarDetector {
+    /// Active bar sizes (fraction of area height, fraction of area width).
+    active: (f32, f32),
+    pending: (f32, f32),
+    pending_since: Instant,
+}
+
+const BAR_THRESHOLD: u8 = 24; // max channel at or below this = black
+const BAR_LINES: u32 = 16; // sample lines per side
+const BAR_MAX: f32 = 0.4; // never treat more than 40% of a side as bars
+const BAR_STABLE_GROW: Duration = Duration::from_millis(900); // bars appear / grow
+const BAR_STABLE_SHRINK: Duration = Duration::from_millis(250); // content enters the bars
+
+impl BarDetector {
+    fn new() -> Self {
+        Self { active: (0.0, 0.0), pending: (0.0, 0.0), pending_since: Instant::now() }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Bar sizes (fractions) seen in this frame; None for a dark frame.
+    fn scan(f: &Frame, area: Rect) -> Option<(f32, f32)> {
+        let lim_y = area.h() * BAR_MAX;
+        let lim_x = area.w() * BAR_MAX;
+        let lit = |x: f32, y: f32| {
+            let (r, g, b) = f.px(x, y);
+            r.max(g).max(b) > BAR_THRESHOLD
+        };
+        // Distance from `from` (stepping by `step`) to the first lit pixel.
+        let first = |from: f32, limit: f32, step: f32, probe: &dyn Fn(f32) -> bool| -> Option<f32> {
+            let mut d = 0.0;
+            while d <= limit {
+                if probe(from + d * step) {
+                    return Some(d);
+                }
+                d += 1.0;
+            }
+            None
+        };
+        let (mut top, mut bottom, mut left, mut right) = (f32::MAX, f32::MAX, f32::MAX, f32::MAX);
+        let mut any = false;
+        for k in 0..BAR_LINES {
+            let x = area.x0 + (k as f32 + 0.5) * area.w() / BAR_LINES as f32;
+            let y = area.y0 + (k as f32 + 0.5) * area.h() / BAR_LINES as f32;
+            if let Some(d) = first(area.y0, lim_y, 1.0, &|yy| lit(x, yy)) { top = top.min(d); any = true; }
+            if let Some(d) = first(area.y1 - 1.0, lim_y, -1.0, &|yy| lit(x, yy)) { bottom = bottom.min(d); any = true; }
+            if let Some(d) = first(area.x0, lim_x, 1.0, &|xx| lit(xx, y)) { left = left.min(d); any = true; }
+            if let Some(d) = first(area.x1 - 1.0, lim_x, -1.0, &|xx| lit(xx, y)) { right = right.min(d); any = true; }
+        }
+        if !any {
+            return None; // (almost) black frame: keep the current state
+        }
+        let tb = top.min(bottom).min(lim_y);
+        let lr = left.min(right).min(lim_x);
+        // Ignore thin bars (< 1%); quantize up to 0.5% steps so the area
+        // stays steady and never includes a sliver of the bar.
+        let q = |v: f32, size: f32| {
+            let frac = v / size;
+            if frac < 0.01 { 0.0 } else { (frac * 200.0).ceil() / 200.0 }
+        };
+        Some((q(tb, area.h()), q(lr, area.w())))
+    }
+
+    fn update(&mut self, f: &Frame, area: Rect) -> Rect {
+        if let Some(c) = Self::scan(f, area) {
+            let near = |a: f32, b: f32| (a - b).abs() <= 0.006;
+            if !(near(c.0, self.pending.0) && near(c.1, self.pending.1)) {
+                self.pending = c;
+                self.pending_since = Instant::now();
+            }
+            let shrinking = self.pending.0 < self.active.0 || self.pending.1 < self.active.1;
+            let need = if shrinking { BAR_STABLE_SHRINK } else { BAR_STABLE_GROW };
+            if self.pending != self.active && self.pending_since.elapsed() >= need {
+                self.active = self.pending;
+                log::info!(
+                    "Black bars: top/bottom {:.1}% left/right {:.1}%",
+                    self.active.0 * 100.0,
+                    self.active.1 * 100.0
+                );
+            }
+        }
+        let (tb, lr) = self.active;
+        Rect {
+            x0: area.x0 + lr * area.w(),
+            x1: area.x1 - lr * area.w(),
+            y0: area.y0 + tb * area.h(),
+            y1: area.y1 - tb * area.h(),
+        }
+    }
+}
+
+// ───────────────────────── extractor ─────────────────────────
 
 const SMOOTHING_FRAMES: usize = 10;
 
+pub struct ColorExtractor {
+    settings: ExtractSettings,
+    edges: EdgeLeds,
+    slots: Vec<Slot>,
+    frame_size: (u32, u32),
+    bars: BarDetector,
+    history: VecDeque<Vec<Color>>,
+}
+
 impl ColorExtractor {
-    /// 설정 변경 시 파라미터 업데이트 (자동 적용)
-    pub fn update_config(
-        &mut self,
-        lamp_count: u32,
-        gamma: f32,
-        saturation: f32,
-        light_compression: bool,
-        smoothing: bool,
-        reverse: bool,
-        edge_number: u8,
-        edges_requested: EdgeLeds,
-    ) {
-        if self.lamp_count != lamp_count
-            || self.edges_requested != edges_requested
-            || self.edge_number != edge_number
-        {
-            self.lamp_count = lamp_count;
-            self.edges_requested = edges_requested;
-            self.cols = 0; // force layout/grid recompute
-            self.history.clear(); // LED count may change; old frames would misalign
-        }
-        self.gamma = gamma;
-        self.saturation = saturation;
-        self.light_compression = light_compression;
-        self.smoothing = smoothing;
-        self.reverse = reverse;
-        self.edge_number = edge_number;
-    }
-
-    pub fn new(
-        lamps_amount: u32,
-        _sample_width: u32,
-        gamma: f32,
-        saturation: f32,
-        light_compression: bool,
-        smoothing: bool,
-        reverse: bool,
-        edge_number: u8,
-        edges_requested: EdgeLeds,
-    ) -> Self {
+    pub fn new(settings: ExtractSettings) -> Self {
         Self {
-            cols: 0,
-            rows: 0,
-            lamp_count: lamps_amount,
-            gamma,
-            saturation,
-            light_compression,
-            reverse,
-            edge_number,
-            edges_requested,
+            settings,
             edges: EdgeLeds::default(),
+            slots: Vec::new(),
             frame_size: (0, 0),
+            bars: BarDetector::new(),
             history: VecDeque::with_capacity(SMOOTHING_FRAMES + 1),
-            smoothing,
         }
     }
 
-    /// BGRA 프레임 데이터에서 각 LED의 색상 추출 (전체 파이프라인)
-    pub fn extract(&mut self, data: &[u8], pitch: u32, width: u32, height: u32) -> Vec<(u8, u8, u8)> {
-        // 1. Layout + grid size (first frame, config change or resolution change)
-        if self.cols == 0 || self.frame_size != (width, height) {
-            self.frame_size = (width, height);
-            self.edges = resolve_edges(self.edges_requested, self.lamp_count, self.edge_number, width, height);
-            // One cell per LED along each edge (at least the old 16x9 grid),
-            // so every LED samples its own stretch of the screen.
-            let (gc, gr) = aspect_grid(width, height);
-            self.cols = gc.max(self.edges.top).max(self.edges.bottom).min(width.max(1));
-            self.rows = gr.max(self.edges.left).max(self.edges.right).min(height.max(1));
+    /// Apply new settings (config reload). Layout-affecting changes force a
+    /// recompute and clear the smoothing history.
+    pub fn update_settings(&mut self, s: ExtractSettings) {
+        let layout_changed = s.lamp_count != self.settings.lamp_count
+            || s.edges != self.settings.edges
+            || s.edge_number != self.settings.edge_number
+            || s.reverse != self.settings.reverse;
+        if s.area != self.settings.area || s.auto_bars != self.settings.auto_bars {
+            self.bars.reset();
+        }
+        self.settings = s;
+        if layout_changed {
+            self.frame_size = (0, 0);
             self.history.clear();
+        }
+    }
+
+    /// BGRA frame -> one color per LED, in strip order.
+    pub fn extract(&mut self, data: &[u8], pitch: u32, width: u32, height: u32) -> Vec<Color> {
+        let s = self.settings;
+        if self.frame_size != (width, height) {
+            self.frame_size = (width, height);
+            self.edges = resolve_edges(s.edges, s.lamp_count, s.edge_number, width, height);
+            self.slots = led_slots(self.edges, s.edge_number, s.reverse);
+            self.history.clear();
+            self.bars.reset();
             log::info!(
-                "LED layout L{} T{} R{} B{} | grid {}x{} ({}x{})",
-                self.edges.left, self.edges.top, self.edges.right, self.edges.bottom,
-                self.cols, self.rows, width, height
+                "LED layout L{} T{} R{} B{} ({}x{})",
+                self.edges.left, self.edges.top, self.edges.right, self.edges.bottom, width, height
             );
         }
+        if width == 0 || height == 0 {
+            return vec![(0, 0, 0); self.slots.len()];
+        }
 
-        // 2. Screen -> grid cell averages
-        let grid = capture_grid(data, pitch, width, height, self.cols, self.rows);
+        let f = Frame { data, pitch, w: width, h: height };
+        let mut area = area_rect(s.area, width as f32, height as f32);
+        if s.auto_bars {
+            area = self.bars.update(&f, area);
+        }
+        if area.w() < 4.0 || area.h() < 4.0 {
+            return vec![(0, 0, 0); self.slots.len()];
+        }
 
-        // 3-4. Edge colors, resampled per edge, in strip order
-        let mapped = extract_led_colors(&grid, self.cols, self.rows, self.edges, self.edge_number, self.reverse);
+        let colors = match s.mapping {
+            Mapping::Edges => map_edges(&f, area, &self.slots, s.depth),
+            Mapping::Radial => map_radial(&f, area, &self.slots, s.shape, s.region_size, s.radial_band),
+            Mapping::Average => map_average(&f, area, self.slots.len()),
+            Mapping::Dominant => map_dominant(&f, area, self.slots.len()),
+        };
 
-        // 5. Raw RGB 반환 — 채도/광량압축/convertToBlack 등은
-        //    sender_loop에서 원본 SyncLight 동일 순서로 처리
-        let processed: Vec<(u8, u8, u8)> = mapped
-            .iter()
-            .map(|c| (c.r, c.g, c.b))
-            .collect();
-
-        // 6. 시간축 스무딩 (최근 N 프레임 평균)
-        if self.smoothing {
-            self.history.push_back(processed);
+        if s.smoothing {
+            self.history.push_back(colors);
             if self.history.len() > SMOOTHING_FRAMES {
                 self.history.pop_front();
             }
             self.averaged_colors()
         } else {
-            processed
+            colors
         }
     }
 
-    /// 히스토리에서 프레임 평균 계산 (SyncLight: A 함수)
-    fn averaged_colors(&self) -> Vec<(u8, u8, u8)> {
-        let frame_count = self.history.len();
-        if frame_count == 0 {
-            return vec![(0, 0, 0); self.lamp_count as usize];
-        }
-        if frame_count == 1 {
-            return self.history[0].clone();
-        }
-
-        let led_count = self.history[0].len();
-        (0..led_count)
+    fn averaged_colors(&self) -> Vec<Color> {
+        let frames = self.history.len() as u32;
+        let n = self.history.back().map_or(0, |v| v.len());
+        (0..n)
             .map(|i| {
-                let mut r_sum = 0u32;
-                let mut g_sum = 0u32;
-                let mut b_sum = 0u32;
-                for frame in &self.history {
-                    if i < frame.len() {
-                        r_sum += frame[i].0 as u32;
-                        g_sum += frame[i].1 as u32;
-                        b_sum += frame[i].2 as u32;
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for fr in &self.history {
+                    if let Some(c) = fr.get(i) {
+                        r += c.0 as u32;
+                        g += c.1 as u32;
+                        b += c.2 as u32;
                     }
                 }
-                (
-                    (r_sum / frame_count as u32) as u8,
-                    (g_sum / frame_count as u32) as u8,
-                    (b_sum / frame_count as u32) as u8,
-                )
+                ((r / frames) as u8, (g / frames) as u8, (b / frames) as u8)
             })
             .collect()
     }
 }
 
+// ───────────────────────── tests ─────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: u32 = 3440;
+    const H: u32 = 1440;
+
+    /// Gradient frame: R = x, G = y, B = 128. Optional black pillarbox of `bar` px.
+    fn frame(bar: u32) -> Vec<u8> {
+        let mut d = vec![0u8; (W * H * 4) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                if x < bar || x >= W - bar {
+                    continue;
+                }
+                let o = ((y * W + x) * 4) as usize;
+                d[o] = 128;
+                d[o + 1] = (y * 255 / (H - 1)) as u8;
+                d[o + 2] = (x * 255 / (W - 1)) as u8;
+            }
+        }
+        d
+    }
+
+    fn settings() -> ExtractSettings {
+        ExtractSettings {
+            lamp_count: 75,
+            edges: EdgeLeds { left: 17, top: 41, right: 17, bottom: 0 },
+            smoothing: false,
+            ..Default::default()
+        }
+    }
+
+    fn run(s: ExtractSettings, data: &[u8]) -> Vec<Color> {
+        ColorExtractor::new(s).extract(data, W * 4, W, H)
+    }
+
+    #[test]
+    fn edges_order_and_reverse() {
+        let d = frame(0);
+        for rev in [false, true] {
+            let out = run(ExtractSettings { reverse: rev, ..settings() }, &d);
+            assert_eq!(out.len(), 75);
+            let (s1, top, s2) = (&out[..17], &out[17..58], &out[58..]);
+            assert!(s1[0].1 > s1[16].1, "first side goes bottom -> top");
+            assert!(s2[0].1 < s2[16].1, "last side goes top -> bottom");
+            assert!(top.iter().all(|c| c.1 < 40), "top reads the top");
+            if rev {
+                assert!(top[0].0 > top[40].0);
+                assert!(s1.iter().all(|c| c.0 > 220), "starts on the right");
+            } else {
+                assert!(top[0].0 < top[40].0);
+                assert!(s1.iter().all(|c| c.0 < 35), "starts on the left");
+            }
+        }
+    }
+
+    #[test]
+    fn depth_controls_how_far_in() {
+        let d = frame(0);
+        let shallow = run(ExtractSettings { depth: 0.02, ..settings() }, &d);
+        let deep = run(ExtractSettings { depth: 0.4, ..settings() }, &d);
+        // left side: deeper strip reaches further right -> higher R
+        assert!(deep[8].0 > shallow[8].0 + 20);
+    }
+
+    #[test]
+    fn pillarbox_needs_area_or_detection() {
+        let bar = (W - H * 16 / 9) / 2; // 16:9 video on 21:9: 440 px bars
+        let d = frame(bar);
+        // Full screen: side LEDs see only black.
+        let out = run(settings(), &d);
+        assert!(out[..17].iter().all(|c| *c == (0, 0, 0)));
+        // 16:9 preset: side LEDs see the picture.
+        let out = run(ExtractSettings { area: Area::Aspect(16.0 / 9.0), ..settings() }, &d);
+        assert!(out[..17].iter().all(|c| c.2 == 128), "{:?}", &out[..3]);
+        // Automatic detection (bars must be stable for a moment).
+        let mut ex = ColorExtractor::new(ExtractSettings { auto_bars: true, ..settings() });
+        ex.extract(&d, W * 4, W, H);
+        std::thread::sleep(BAR_STABLE_GROW + Duration::from_millis(50));
+        let out = ex.extract(&d, W * 4, W, H);
+        assert!(out[..17].iter().all(|c| c.2 == 128), "{:?}", &out[..3]);
+        // A fully black frame keeps the detected area.
+        let black = vec![0u8; (W * H * 4) as usize];
+        ex.extract(&black, W * 4, W, H);
+        assert_eq!(ex.bars.active.1 > 0.1, true);
+    }
+
+    #[test]
+    fn radial_follows_direction() {
+        let d = frame(0);
+        for shape in [Shape::Circle, Shape::Rect(1.0), Shape::Rect(16.0 / 9.0)] {
+            let s = ExtractSettings { mapping: Mapping::Radial, shape, region_size: 0.5, ..settings() };
+            let out = run(s, &d);
+            let left = &out[..17];
+            let top = &out[17..58];
+            assert!(left.iter().all(|c| c.0 < 128), "{:?}", shape);
+            assert!(top.iter().all(|c| c.1 < 128), "{:?}", shape);
+            assert!(top[0].0 < top[40].0, "top goes left -> right");
+        }
+    }
+
+    #[test]
+    fn average_and_dominant() {
+        let d = frame(0);
+        let avg = run(ExtractSettings { mapping: Mapping::Average, ..settings() }, &d);
+        assert!(avg.windows(2).all(|w| w[0] == w[1]));
+        assert!((avg[0].0 as i32 - 127).abs() < 6);
+        // Dominant: mostly dark grey with a vivid red block (~10% of the screen).
+        let mut g = vec![30u8; (W * H * 4) as usize];
+        for y in 420..1020 {
+            for x in 1320..2120 {
+                let o = ((y * W + x) * 4) as usize;
+                g[o] = 0;
+                g[o + 1] = 0;
+                g[o + 2] = 255;
+            }
+        }
+        let dom = run(ExtractSettings { mapping: Mapping::Dominant, ..settings() }, &g);
+        assert_eq!(dom[0], (255, 0, 0));
+    }
+}

@@ -1,7 +1,7 @@
 use eframe::egui;
 use std::path::PathBuf;
 
-use crate::config::{self, Config, LedMode, RhythmSource, SoftEffect};
+use crate::config::{self, CaptureArea, Config, LedMode, MappingMode, RegionShape, RhythmSource, SoftEffect};
 
 const WIRE_MAPS: &[&str] = &["RGB", "RBG", "GRB", "GBR", "BRG", "BGR"];
 
@@ -82,6 +82,28 @@ pub struct Locale {
     pub lang_auto: &'static str,
     pub turn_off_on_sleep: &'static str,
     pub turn_off_on_black: &'static str,
+    pub capture_section: &'static str,
+    pub capture_area: &'static str,
+    pub area_full: &'static str,
+    pub area_custom: &'static str,
+    pub margins: &'static str,
+    pub auto_bars: &'static str,
+    pub experimental: &'static str,
+    pub auto_bars_hint: &'static str,
+    pub mapping_label: &'static str,
+    pub map_edges: &'static str,
+    pub map_radial: &'static str,
+    pub map_average: &'static str,
+    pub map_dominant: &'static str,
+    pub dominant_hint: &'static str,
+    pub depth: &'static str,
+    pub region_shape: &'static str,
+    pub shape_circle: &'static str,
+    pub shape_square: &'static str,
+    pub region_size: &'static str,
+    pub radial_band: &'static str,
+    pub aspect_label: &'static str,
+    pub preview_hint: &'static str,
 }
 
 static KO: Locale = Locale {
@@ -176,6 +198,28 @@ static KO: Locale = Locale {
     lang_auto: "자동",
     turn_off_on_sleep: "모니터 절전 시 LED 끄기",
     turn_off_on_black: "검정 화면 시 LED 끄기",
+    capture_section: "캡처 영역",
+    capture_area: "영역:",
+    area_full: "전체 화면",
+    area_custom: "사용자 지정",
+    margins: "여백 (%)",
+    auto_bars: "검은 여백 자동 감지",
+    experimental: "실험적",
+    auto_bars_hint: "어두운 장면이나 여백 속 자막에서 오인식할 수 있습니다",
+    mapping_label: "방식:",
+    map_edges: "가장자리",
+    map_radial: "중앙 (방사형)",
+    map_average: "평균 색",
+    map_dominant: "주요 색",
+    dominant_hint: "가장 무거운 방식 (실제로는 여전히 가벼움)",
+    depth: "깊이 (%)",
+    region_shape: "모양:",
+    shape_circle: "원",
+    shape_square: "정사각형",
+    region_size: "크기 (%)",
+    radial_band: "읽는 범위 (%)",
+    aspect_label: "비율:",
+    preview_hint: "미리보기: 파랑 = 캡처 영역, 주황 = 읽는 부분",
 };
 
 static EN: Locale = Locale {
@@ -270,6 +314,144 @@ static EN: Locale = Locale {
     lang_auto: "Auto",
     turn_off_on_sleep: "Turn off LEDs on monitor sleep",
     turn_off_on_black: "Turn off LEDs on black screen",
+    capture_section: "Capture Area",
+    capture_area: "Area:",
+    area_full: "Full screen",
+    area_custom: "Custom",
+    margins: "Margins (%)",
+    auto_bars: "Detect black bars automatically",
+    experimental: "Experimental",
+    auto_bars_hint: "May misfire on dark scenes or subtitles inside the bars",
+    mapping_label: "Mode:",
+    map_edges: "Edges",
+    map_radial: "Center (radial)",
+    map_average: "Average color",
+    map_dominant: "Dominant color",
+    dominant_hint: "Heaviest mode (still light in practice)",
+    depth: "Depth (%)",
+    region_shape: "Shape:",
+    shape_circle: "Circle",
+    shape_square: "Square",
+    region_size: "Size (%)",
+    radial_band: "Band read (%)",
+    aspect_label: "Ratio:",
+    preview_hint: "Preview: blue = capture area, orange = what the LEDs read",
+};
+
+static PT: Locale = Locale {
+    tab_sync: "Sincronizar tela",
+    tab_dynamic: "Efeitos dinâmicos",
+    tab_sound: "Reagir ao som",
+    tab_static: "Cor fixa",
+    led_on: "LED ON",
+    led_off: "LED OFF",
+    led_off_msg: "Os LEDs estão desligados",
+    led_off_hint: "Clique numa aba de modo para ligar os LEDs",
+    brightness: "Brilho:",
+    settings: "Configurações",
+    applied: "Aplicado",
+    save_failed_prefix: "Falha ao salvar: ",
+    failed_keyword: "falha",
+    sync_speed: "Velocidade de sincronização",
+    speed_fastest: "Máxima",
+    speed_fast: "Rápida",
+    speed_normal: "Normal",
+    speed_slow: "Lenta",
+    color_processing: "Processamento de cor",
+    saturation: "Saturação",
+    gamma: "Gama",
+    light_compression: "Compressão de luz (economia de energia USB)",
+    smoothing: "Transição suave",
+    led_layout: "Disposição dos LEDs",
+    direction: "Direção:",
+    dir_ltr: "Esquerda → Direita",
+    dir_rtl: "Direita → Esquerda",
+    edges: "Lados:",
+    edges_3: "3 lados (topo/esq./dir.)",
+    edges_4: "4 lados",
+    leds_per_edge: "LEDs por lado:",
+    leds_per_edge_hint: "Tudo 0 = dividir automaticamente pela proporção da tela",
+    edge_left: "Esq.",
+    edge_top: "Topo",
+    edge_right: "Dir.",
+    edge_bottom: "Base",
+    pattern_hint: "Escolha um padrão para aplicar na hora",
+    effect_speed: "Velocidade do efeito",
+    sound_source: "Fonte de som",
+    source_controller: "Controlador (microfone embutido)",
+    source_computer: "Computador (áudio do PC)",
+    audio_device: "Dispositivo de saída:",
+    audio_device_default: "Padrão do Windows (segue mudanças)",
+    audio_device_refresh: "Atualizar",
+    audio_intensity: "Intensidade",
+    audio_fps: "Atualização (fps)",
+    color_adjust: "Ajuste de cor",
+    quick_select: "Seleção rápida",
+    static_animation: "Animação da cor fixa",
+    anim_none: "Nenhuma",
+    anim_breathe: "Respirar",
+    anim_rotate: "Girar",
+    speed: "Velocidade",
+    device: "Dispositivo",
+    led_count: "Quantidade de LEDs:",
+    monitor_label: "Monitor:",
+    capture_fps: "FPS de captura:",
+    app_section: "Aplicativo",
+    autostart: "Iniciar com o Windows",
+    autostart_failed_prefix: "Falha ao configurar início automático: ",
+    save_settings: "  Salvar configurações  ",
+    dynamic_effects: &[
+        "Fluxo arco-íris", "Respiração", "Perseguição de cor",
+        "Meteoro", "Brilhos", "Degradê", "Letreiro",
+    ],
+    sound_effects: &[
+        "Ritmo onda", "Ritmo pulso", "Ritmo espectro",
+        "Ritmo flash", "Ritmo degradê", "Ritmo perseguição", "Ritmo arco-íris",
+    ],
+    color_presets: &[
+        ("Vermelho", [255, 0, 0]),
+        ("Laranja", [255, 120, 0]),
+        ("Amarelo", [255, 255, 0]),
+        ("Verde", [0, 255, 0]),
+        ("Ciano", [0, 255, 255]),
+        ("Azul", [0, 0, 255]),
+        ("Roxo", [150, 0, 255]),
+        ("Rosa", [255, 0, 150]),
+        ("Branco", [255, 255, 255]),
+        ("Branco quente", [255, 180, 100]),
+    ],
+    tray_pause: "Pausar",
+    tray_resume: "Retomar",
+    tray_settings: "Configurações",
+    tray_reset_usb: "Reiniciar USB do dispositivo",
+    tray_quit: "Sair",
+    tray_paused_tooltip: "SyncRGB (pausado)",
+    language_label: "Idioma",
+    lang_auto: "Automático",
+    turn_off_on_sleep: "Desligar LEDs quando o monitor dormir",
+    turn_off_on_black: "Desligar LEDs com tela preta",
+    capture_section: "Área de captura",
+    capture_area: "Área:",
+    area_full: "Tela inteira",
+    area_custom: "Personalizada",
+    margins: "Margens (%)",
+    auto_bars: "Detectar barras pretas automaticamente",
+    experimental: "Experimental",
+    auto_bars_hint: "Pode errar em cenas escuras ou com legendas dentro das barras",
+    mapping_label: "Modo:",
+    map_edges: "Bordas",
+    map_radial: "Centro (radial)",
+    map_average: "Cor média",
+    map_dominant: "Cor dominante",
+    dominant_hint: "O modo mais pesado (ainda leve na prática)",
+    depth: "Profundidade (%)",
+    region_shape: "Forma:",
+    shape_circle: "Círculo",
+    shape_square: "Quadrado",
+    region_size: "Tamanho (%)",
+    radial_band: "Faixa lida (%)",
+    aspect_label: "Proporção:",
+    preview_hint: "Prévia: azul = área de captura, laranja = o que os LEDs leem",
 };
 
 pub fn resolve_locale(lang: &crate::config::Language) -> &'static Locale {
@@ -277,10 +459,15 @@ pub fn resolve_locale(lang: &crate::config::Language) -> &'static Locale {
     match lang {
         Language::Ko => &KO,
         Language::En => &EN,
+        Language::Pt => &PT,
         Language::Auto => {
             use windows::Win32::Globalization::GetUserDefaultUILanguage;
             let lang_id = unsafe { GetUserDefaultUILanguage() };
-            if lang_id & 0x3FF == 0x12 { &KO } else { &EN }
+            match lang_id & 0x3FF {
+                0x12 => &KO, // LANG_KOREAN
+                0x16 => &PT, // LANG_PORTUGUESE
+                _ => &EN,
+            }
         }
     }
 }
@@ -710,6 +897,126 @@ impl SettingsGui {
             }
             if changed { self.save_and_apply(ui.input(|i| i.time)); }
         });
+
+        self.draw_capture_section(ui);
+    }
+
+    /// Capture area, black-bar detection and mapping mode, with a preview.
+    fn draw_capture_section(&mut self, ui: &mut egui::Ui) {
+        let locale = self.locale;
+        section(ui, locale.capture_section, |ui| {
+            let mut changed = false;
+            let sync = &mut self.config.sync;
+
+            // ── Area ──
+            ui.horizontal(|ui| {
+                ui.label(locale.capture_area);
+                let label = |a: CaptureArea| match a {
+                    CaptureArea::Full => locale.area_full,
+                    CaptureArea::Ratio16x9 => "16:9",
+                    CaptureArea::Ratio21x9 => "21:9",
+                    CaptureArea::Ratio32x9 => "32:9",
+                    CaptureArea::Ratio4x3 => "4:3",
+                    CaptureArea::Custom => locale.area_custom,
+                };
+                egui::ComboBox::from_id_salt("capture_area")
+                    .selected_text(label(sync.capture_area))
+                    .show_ui(ui, |ui| {
+                        for a in [CaptureArea::Full, CaptureArea::Ratio16x9, CaptureArea::Ratio21x9,
+                                  CaptureArea::Ratio32x9, CaptureArea::Ratio4x3, CaptureArea::Custom] {
+                            if ui.selectable_value(&mut sync.capture_area, a, label(a)).changed() { changed = true; }
+                        }
+                    });
+            });
+            if sync.capture_area == CaptureArea::Custom {
+                ui.label(locale.margins);
+                ui.horizontal(|ui| {
+                    for (l, v) in [
+                        (locale.edge_left, &mut sync.area_margin_left),
+                        (locale.edge_top, &mut sync.area_margin_top),
+                        (locale.edge_right, &mut sync.area_margin_right),
+                        (locale.edge_bottom, &mut sync.area_margin_bottom),
+                    ] {
+                        ui.label(l);
+                        if ui.add(egui::DragValue::new(v).range(0.0..=45.0).speed(0.25).suffix("%")).changed() { changed = true; }
+                    }
+                });
+            }
+
+            // ── Automatic black bars ──
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut sync.auto_black_bars, locale.auto_bars).changed() { changed = true; }
+                ui.label(egui::RichText::new(locale.experimental).size(11.0).color(egui::Color32::from_rgb(230, 160, 40)));
+            });
+            if sync.auto_black_bars {
+                ui.label(egui::RichText::new(locale.auto_bars_hint).size(11.0).weak());
+            }
+
+            ui.separator();
+
+            // ── Mapping ──
+            ui.horizontal_wrapped(|ui| {
+                ui.label(locale.mapping_label);
+                for (m, l) in [
+                    (MappingMode::Edges, locale.map_edges),
+                    (MappingMode::Radial, locale.map_radial),
+                    (MappingMode::Average, locale.map_average),
+                    (MappingMode::Dominant, locale.map_dominant),
+                ] {
+                    if ui.selectable_value(&mut sync.mapping, m, l).changed() { changed = true; }
+                }
+            });
+
+            match sync.mapping {
+                MappingMode::Edges => {
+                    if ui.add(egui::Slider::new(&mut sync.depth, 1.0..=50.0).step_by(0.5).text(locale.depth)).drag_stopped() { changed = true; }
+                }
+                MappingMode::Radial => {
+                    ui.horizontal(|ui| {
+                        ui.label(locale.region_shape);
+                        let label = |sh: RegionShape| match sh {
+                            RegionShape::Circle => locale.shape_circle,
+                            RegionShape::Square => locale.shape_square,
+                            RegionShape::Ratio4x3 => "4:3",
+                            RegionShape::Ratio16x9 => "16:9",
+                            RegionShape::Ratio21x9 => "21:9",
+                            RegionShape::Custom => locale.area_custom,
+                        };
+                        egui::ComboBox::from_id_salt("region_shape")
+                            .selected_text(label(sync.region_shape))
+                            .show_ui(ui, |ui| {
+                                for sh in [RegionShape::Circle, RegionShape::Square, RegionShape::Ratio4x3,
+                                           RegionShape::Ratio16x9, RegionShape::Ratio21x9, RegionShape::Custom] {
+                                    if ui.selectable_value(&mut sync.region_shape, sh, label(sh)).changed() { changed = true; }
+                                }
+                            });
+                        if sync.region_shape == RegionShape::Custom {
+                            ui.label(locale.aspect_label);
+                            if ui.add(egui::DragValue::new(&mut sync.region_aspect_w).range(1.0..=64.0).speed(0.1)).changed() { changed = true; }
+                            ui.label(":");
+                            if ui.add(egui::DragValue::new(&mut sync.region_aspect_h).range(1.0..=64.0).speed(0.1)).changed() { changed = true; }
+                        }
+                    });
+                    if ui.add(egui::Slider::new(&mut sync.region_size, 10.0..=100.0).step_by(1.0).text(locale.region_size)).drag_stopped() { changed = true; }
+                    if ui.add(egui::Slider::new(&mut sync.radial_band, 5.0..=100.0).step_by(1.0).text(locale.radial_band)).drag_stopped() { changed = true; }
+                }
+                MappingMode::Average => {}
+                MappingMode::Dominant => {
+                    ui.label(egui::RichText::new(locale.dominant_hint).size(11.0).weak());
+                }
+            }
+
+            // ── Preview ──
+            ui.add_space(6.0);
+            let monitor = ui.ctx().input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(16.0, 9.0));
+            let aspect = (monitor.x / monitor.y.max(1.0)).clamp(1.0, 4.0);
+            let w = ui.available_width().min(380.0);
+            let (resp, painter) = ui.allocate_painter(egui::vec2(w, w / aspect), egui::Sense::hover());
+            draw_capture_preview(&painter, resp.rect, &self.config);
+            ui.label(egui::RichText::new(locale.preview_hint).size(11.0).weak());
+
+            if changed { self.save_and_apply(ui.input(|i| i.time)); }
+        });
     }
 
     fn draw_dynamic_tab(&mut self, ui: &mut egui::Ui) {
@@ -944,6 +1251,7 @@ impl SettingsGui {
                 if ui.selectable_value(lang, config::Language::Auto, locale.lang_auto).changed() { changed = true; }
                 if ui.selectable_value(lang, config::Language::En, "English").changed() { changed = true; }
                 if ui.selectable_value(lang, config::Language::Ko, "한국어").changed() { changed = true; }
+                if ui.selectable_value(lang, config::Language::Pt, "Português").changed() { changed = true; }
                 if changed {
                     self.locale = resolve_locale(&self.config.app.language);
                     self.save_and_apply(ui.input(|i| i.time));
@@ -1018,4 +1326,66 @@ fn effect_button(ui: &mut egui::Ui, name: &str, color: egui::Color32, selected: 
     );
 
     resp.clicked()
+}
+
+/// Schematic preview of the capture settings inside `screen` (the monitor).
+fn draw_capture_preview(painter: &egui::Painter, screen: egui::Rect, cfg: &Config) {
+    use crate::color::extractor::{area_rect, radial_region, Shape};
+    let blue = egui::Color32::from_rgb(70, 140, 255);
+    let orange = egui::Color32::from_rgb(255, 150, 40);
+    let fill = egui::Color32::from_rgba_unmultiplied(255, 150, 40, 70);
+
+    painter.rect_filled(screen, 4.0, egui::Color32::from_gray(20));
+    painter.rect_stroke(screen, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(110)));
+
+    let s = cfg.extract_settings();
+    let a = area_rect(s.area, screen.width(), screen.height());
+    let area = egui::Rect::from_min_max(
+        screen.min + egui::vec2(a.x0, a.y0),
+        screen.min + egui::vec2(a.x1, a.y1),
+    );
+    painter.rect_stroke(area, 0.0, egui::Stroke::new(1.5_f32, blue));
+
+    match cfg.sync.mapping {
+        MappingMode::Edges => {
+            let d = (s.depth * area.width().min(area.height())).max(1.0);
+            let mut bands = vec![
+                egui::Rect::from_min_max(area.min, egui::pos2(area.max.x, area.min.y + d)),
+                egui::Rect::from_min_max(area.min, egui::pos2(area.min.x + d, area.max.y)),
+                egui::Rect::from_min_max(egui::pos2(area.max.x - d, area.min.y), area.max),
+            ];
+            if cfg.sync.edge_number >= 4 {
+                bands.push(egui::Rect::from_min_max(egui::pos2(area.min.x, area.max.y - d), area.max));
+            }
+            for b in bands {
+                painter.rect_filled(b, 0.0, fill);
+            }
+        }
+        MappingMode::Radial => {
+            let (hw, hh) = radial_region(a, s.shape, s.region_size);
+            let c = area.center();
+            let inner = 1.0 - s.radial_band;
+            match s.shape {
+                Shape::Circle => {
+                    painter.circle_filled(c, hw, fill);
+                    if inner > 0.0 {
+                        painter.circle_filled(c, hw * inner, egui::Color32::from_gray(20));
+                    }
+                    painter.circle_stroke(c, hw, egui::Stroke::new(1.5_f32, orange));
+                }
+                Shape::Rect(_) => {
+                    let outer = egui::Rect::from_center_size(c, egui::vec2(hw * 2.0, hh * 2.0));
+                    painter.rect_filled(outer, 0.0, fill);
+                    if inner > 0.0 {
+                        let r = egui::Rect::from_center_size(c, egui::vec2(hw * 2.0 * inner, hh * 2.0 * inner));
+                        painter.rect_filled(r, 0.0, egui::Color32::from_gray(20));
+                    }
+                    painter.rect_stroke(outer, 0.0, egui::Stroke::new(1.5_f32, orange));
+                }
+            }
+        }
+        MappingMode::Average | MappingMode::Dominant => {
+            painter.rect_filled(area, 0.0, fill);
+        }
+    }
 }
