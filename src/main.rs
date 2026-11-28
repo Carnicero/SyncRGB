@@ -355,6 +355,7 @@ fn sender_loop(
 
     // 컴퓨터 리듬용 오디오 미터 (필요 시 초기화)
     let mut audio_meter: Option<audio::AudioMeter> = None;
+    let mut audio_retry_at = Instant::now();
     // 소프트웨어 효과 타이머
     let mut soft_tick: f64 = 0.0;
 
@@ -530,10 +531,18 @@ fn sender_loop(
             }
         } else if current_mode == LedMode::Sound && effect_cfg.rhythm_source == RhythmSource::Computer {
             // 컴퓨터 리듬: 오디오 볼륨 → setComputerRhythm 반복
-            if audio_meter.is_none() {
-                audio_meter = audio::AudioMeter::new().ok();
-                if audio_meter.is_none() {
-                    log::warn!("오디오 미터 초기화 실패");
+            // Re-bind when the selected device changes, the device disappears,
+            // or (following the default) Windows switches its default output.
+            if audio_meter.as_mut().map_or(false, |m| m.needs_rebuild(&effect_cfg.audio_device)) {
+                audio_meter = None;
+            }
+            if audio_meter.is_none() && Instant::now() >= audio_retry_at {
+                match audio::AudioMeter::new(&effect_cfg.audio_device) {
+                    Ok(m) => audio_meter = Some(m),
+                    Err(e) => {
+                        log::warn!("오디오 미터 초기화 실패: {}", e);
+                        audio_retry_at = Instant::now() + Duration::from_secs(2);
+                    }
                 }
             }
             if let Some(ref mut meter) = audio_meter {

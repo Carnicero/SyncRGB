@@ -128,6 +128,9 @@ pub struct EffectConfig {
     pub rhythm_source: RhythmSource,
     #[serde(default)]
     pub soft_effect: SoftEffect,
+    /// Output device for "Computer" rhythm. Empty = follow Windows default.
+    #[serde(default)]
+    pub audio_device: String,
 }
 
 impl Default for EffectConfig {
@@ -142,6 +145,7 @@ impl Default for EffectConfig {
             effect_speed: 50,
             rhythm_source: RhythmSource::Controller,
             soft_effect: SoftEffect::None,
+            audio_device: String::new(),
         }
     }
 }

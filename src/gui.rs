@@ -49,6 +49,9 @@ pub struct Locale {
     pub sound_source: &'static str,
     pub source_controller: &'static str,
     pub source_computer: &'static str,
+    pub audio_device: &'static str,
+    pub audio_device_default: &'static str,
+    pub audio_device_refresh: &'static str,
     pub color_adjust: &'static str,
     pub quick_select: &'static str,
     pub static_animation: &'static str,
@@ -121,6 +124,9 @@ static KO: Locale = Locale {
     sound_source: "음악 소스",
     source_controller: "컨트롤러 (내장 마이크)",
     source_computer: "컴퓨터 (PC 오디오)",
+    audio_device: "출력 장치:",
+    audio_device_default: "Windows 기본 장치 (자동 전환)",
+    audio_device_refresh: "새로고침",
     color_adjust: "색상 조절",
     quick_select: "빠른 선택",
     static_animation: "단색 애니메이션",
@@ -210,6 +216,9 @@ static EN: Locale = Locale {
     sound_source: "Sound Source",
     source_controller: "Controller (Built-in Mic)",
     source_computer: "Computer (PC Audio)",
+    audio_device: "Output device:",
+    audio_device_default: "Windows default (follows changes)",
+    audio_device_refresh: "Refresh",
     color_adjust: "Color Adjustment",
     quick_select: "Quick Select",
     static_animation: "Static Animation",
@@ -442,6 +451,8 @@ struct SettingsGui {
     autostart: bool,
     show_settings: bool,
     locale: &'static Locale,
+    /// Output devices for the "Computer" sound source (None = not loaded yet).
+    audio_devices: Option<Vec<crate::audio::OutputDevice>>,
 }
 
 impl SettingsGui {
@@ -455,6 +466,7 @@ impl SettingsGui {
             tab, led_on, autostart,
             show_settings: false,
             locale,
+            audio_devices: None,
         }
     }
 
@@ -742,6 +754,38 @@ impl SettingsGui {
                 if ui.selectable_value(&mut self.config.effect.rhythm_source, RhythmSource::Computer, locale.source_computer).changed() { changed = true; }
                 if changed { self.save_and_apply(ui.input(|i| i.time)); }
             });
+
+            if self.config.effect.rhythm_source == RhythmSource::Computer {
+                if self.audio_devices.is_none() {
+                    self.audio_devices = Some(crate::audio::list_output_devices());
+                }
+                let devices = self.audio_devices.clone().unwrap_or_default();
+                let current = self.config.effect.audio_device.clone();
+                let selected_text = if current.is_empty() {
+                    locale.audio_device_default.to_string()
+                } else {
+                    devices.iter().find(|d| d.id == current)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| format!("{} (?)", locale.audio_device_default))
+                };
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label(locale.audio_device);
+                    egui::ComboBox::from_id_salt("audio_device")
+                        .selected_text(selected_text)
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_value(&mut self.config.effect.audio_device, String::new(), locale.audio_device_default).changed() { changed = true; }
+                            for d in &devices {
+                                if ui.selectable_value(&mut self.config.effect.audio_device, d.id.clone(), &d.name).changed() { changed = true; }
+                            }
+                        });
+                    if ui.button(locale.audio_device_refresh).clicked() {
+                        self.audio_devices = Some(crate::audio::list_output_devices());
+                    }
+                });
+                if changed { self.save_and_apply(ui.input(|i| i.time)); }
+            }
         });
 
         ui.label(egui::RichText::new(locale.pattern_hint).size(12.0).weak());
