@@ -63,6 +63,7 @@ fn main() {
     let device_released = Arc::new(AtomicBool::new(false));
 
     spawn_shutdown_listener(running.clone(), monitor_off.clone(), suspend_pending.clone(), device_released.clone());
+    install_console_close_handler();
 
     let (tx, rx) = mpsc::sync_channel::<Vec<(u8, u8, u8)>>(2);
 
@@ -370,7 +371,7 @@ fn sender_loop(
         if suspend_pending.load(Ordering::SeqCst) {
             if let Some(c) = conn.take() {
                 log::info!("절전/종료 전환 — LED 끄고 HID 핸들 해제");
-                if let Err(e) = c.turn_off() {
+                if let Err(e) = leds_off(&c, lamps_amount) {
                     log::warn!("전환 전 LED 끄기 실패: {}", e);
                 }
                 blanked_by_screen = false;
@@ -645,7 +646,9 @@ fn sender_loop(
 
     if let Some(c) = conn.take() {
         log::info!("앱 종료 — LED 끄기");
-        let _ = c.turn_off();
+        if let Err(e) = leds_off(&c, lamps_amount) {
+            log::warn!("종료 시 LED 끄기 실패: {}", e);
+        }
     }
     device_released.store(true, Ordering::SeqCst);
 }
@@ -665,6 +668,23 @@ fn effect_cfg_changed(a: &config::EffectConfig, b: &config::EffectConfig) -> boo
 }
 
 /// 모드 적용. 성공 시 true, 실패 시 false 반환.
+/// Turn the strip fully off. `turn_off` alone may leave the last streamed
+/// SC frame (screen sync / PC-audio effects) on some firmware, so send an
+/// all-black frame and a black section first.
+fn leds_off(conn: &DeviceConnection, lamps_amount: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let n = lamps_amount.clamp(1, 254) as usize;
+    let mut data = Vec::with_capacity(n * 5);
+    for i in 0..n {
+        let idx = (i + 1) as u8;
+        data.extend_from_slice(&[idx, 0, 0, 0, idx]);
+    }
+    let _ = conn.set_sync_screen(&data);
+    std::thread::sleep(Duration::from_millis(20));
+    let _ = conn.set_section_led(0, 0, 0, lamps_amount);
+    std::thread::sleep(Duration::from_millis(20));
+    conn.turn_off()
+}
+
 fn apply_mode(conn: &DeviceConnection, effect: &config::EffectConfig, lamps_amount: u32) -> bool {
     log::info!("모드 적용: {:?}", effect.mode);
     let result = match effect.mode {
@@ -896,6 +916,35 @@ fn resume_device(reason: &str) {
     if let Some(suspend) = SUSPEND_FLAG.get() {
         if suspend.swap(false, Ordering::SeqCst) {
             log::info!("{} — 디바이스 재연결 예정", reason);
+        }
+    }
+}
+
+/// With --console, closing the console window or pressing Ctrl+C would kill
+/// the process before the sender loop could turn the LEDs off. Ask it to
+/// stop and wait (briefly) until it has released the device.
+fn install_console_close_handler() {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> BOOL {
+        if let Some(r) = SHUTDOWN_FLAG.get() {
+            r.store(false, Ordering::SeqCst);
+        }
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < deadline {
+            if RELEASED_FLAG.get().map_or(true, |f| f.load(Ordering::SeqCst)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // FALSE: let Windows continue with the default action (exit).
+        BOOL(0)
+    }
+
+    unsafe {
+        if let Err(e) = SetConsoleCtrlHandler(Some(handler), true) {
+            log::debug!("콘솔 종료 핸들러 등록 실패: {}", e);
         }
     }
 }
