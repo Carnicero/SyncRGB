@@ -52,6 +52,8 @@ pub struct Locale {
     pub audio_device: &'static str,
     pub audio_device_default: &'static str,
     pub audio_device_refresh: &'static str,
+    pub audio_intensity: &'static str,
+    pub audio_fps: &'static str,
     pub color_adjust: &'static str,
     pub quick_select: &'static str,
     pub static_animation: &'static str,
@@ -127,6 +129,8 @@ static KO: Locale = Locale {
     audio_device: "출력 장치:",
     audio_device_default: "Windows 기본 장치 (자동 전환)",
     audio_device_refresh: "새로고침",
+    audio_intensity: "강도",
+    audio_fps: "업데이트 (fps)",
     color_adjust: "색상 조절",
     quick_select: "빠른 선택",
     static_animation: "단색 애니메이션",
@@ -219,6 +223,8 @@ static EN: Locale = Locale {
     audio_device: "Output device:",
     audio_device_default: "Windows default (follows changes)",
     audio_device_refresh: "Refresh",
+    audio_intensity: "Intensity",
+    audio_fps: "Update rate (fps)",
     color_adjust: "Color Adjustment",
     quick_select: "Quick Select",
     static_animation: "Static Animation",
@@ -784,6 +790,10 @@ impl SettingsGui {
                         self.audio_devices = Some(crate::audio::list_output_devices());
                     }
                 });
+                if ui.add(egui::Slider::new(&mut self.config.effect.audio_gain, 0.25..=3.0)
+                    .step_by(0.05).text(locale.audio_intensity)).drag_stopped() { changed = true; }
+                if ui.add(egui::Slider::new(&mut self.config.effect.audio_fps, 10..=50)
+                    .text(locale.audio_fps)).drag_stopped() { changed = true; }
                 if changed { self.save_and_apply(ui.input(|i| i.time)); }
             }
         });

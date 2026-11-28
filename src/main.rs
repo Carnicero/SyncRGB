@@ -551,7 +551,7 @@ fn sender_loop(
                 // Render the effect on the PC and stream it LED by LED (SC),
                 // like screen sync. The firmware rhythm mode would use the
                 // controller's microphone instead of the PC audio.
-                audio_fx.update(meter.peak_volume());
+                audio_fx.update(meter.peak_volume(), effect_cfg.audio_gain);
                 let frame = audio_fx.render(effect_cfg.sound_index, lamps_amount as usize);
                 let mut data = Vec::with_capacity(frame.len() * 5);
                 for (i, &(r, g, b)) in frame.iter().enumerate() {
@@ -565,7 +565,13 @@ fn sender_loop(
                 }
             }
             while rx.try_recv().is_ok() {}
-            std::thread::sleep(Duration::from_millis(40));
+            // Frame rate chosen by the user (10..50 fps).
+            let fps = effect_cfg.audio_fps.clamp(10, 50) as u64;
+            let frame = Duration::from_millis(1000 / fps);
+            let spent = send_start.elapsed();
+            if spent < frame {
+                std::thread::sleep(frame - spent);
+            }
             continue;
         } else if current_mode == LedMode::Static && effect_cfg.soft_effect != SoftEffect::None {
             // 소프트웨어 동적 효과 (단색 숨쉬기/회전)
@@ -654,6 +660,8 @@ fn effect_cfg_changed(a: &config::EffectConfig, b: &config::EffectConfig) -> boo
         || a.rhythm_source != b.rhythm_source
         || a.soft_effect != b.soft_effect
         || a.audio_device != b.audio_device
+        || a.audio_gain != b.audio_gain
+        || a.audio_fps != b.audio_fps
 }
 
 /// 모드 적용. 성공 시 true, 실패 시 false 반환.

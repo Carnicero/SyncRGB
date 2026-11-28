@@ -44,8 +44,10 @@ impl AudioFx {
         Self { start: now, last: now, env: 0.0, slow: 0.0, agc_peak: 0.2, flash: 0.0, phase: 0.0, hue: 0.0 }
     }
 
-    /// Feed one peak reading (0..100).
-    pub fn update(&mut self, peak: u8) {
+    /// Feed one peak reading (0..100). `gain` is the user intensity:
+    /// below 1 the effect never reaches full scale, above 1 it saturates
+    /// sooner (more reactive to quiet passages).
+    pub fn update(&mut self, peak: u8, gain: f32) {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().clamp(0.001, 0.2);
         self.last = now;
@@ -59,7 +61,7 @@ impl AudioFx {
         } else {
             self.agc_peak = (self.agc_peak - dt * 0.15 * self.agc_peak).max(0.05);
         }
-        let level = (raw / self.agc_peak).clamp(0.0, 1.0);
+        let level = (raw / self.agc_peak * gain.clamp(0.1, 5.0)).clamp(0.0, 1.0);
 
         // Fast attack, slower release.
         let k = if level > self.env { 0.6 } else { 1.0 - (-dt / 0.18).exp() };
@@ -171,13 +173,13 @@ mod tests {
     fn silence_is_dark_music_is_bright() {
         let mut fx = AudioFx::new();
         for _ in 0..50 {
-            fx.update(0);
+            fx.update(0, 1.0);
         }
         for e in [1u8, 2] {
             assert!(fx.render(e, 75).iter().all(|c| c.0 < 10 && c.1 < 10 && c.2 < 10));
         }
         for _ in 0..10 {
-            fx.update(60);
+            fx.update(60, 1.0);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(fx.level() > 0.8, "AGC should bring steady music near full scale");

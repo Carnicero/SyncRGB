@@ -131,6 +131,12 @@ pub struct EffectConfig {
     /// Output device for "Computer" rhythm. Empty = follow Windows default.
     #[serde(default)]
     pub audio_device: String,
+    /// PC-audio effects: intensity (gain on the level), 0.25..3.0.
+    #[serde(default = "default_audio_gain")]
+    pub audio_gain: f32,
+    /// PC-audio effects: frames per second sent to the strip, 10..50.
+    #[serde(default = "default_audio_fps")]
+    pub audio_fps: u32,
 }
 
 impl Default for EffectConfig {
@@ -146,6 +152,8 @@ impl Default for EffectConfig {
             rhythm_source: RhythmSource::Controller,
             soft_effect: SoftEffect::None,
             audio_device: String::new(),
+            audio_gain: default_audio_gain(),
+            audio_fps: default_audio_fps(),
         }
     }
 }
@@ -182,6 +190,8 @@ fn default_true() -> bool { true }
 fn default_edge_number() -> u8 { 3 }
 fn default_255() -> u8 { 255 }
 fn default_50() -> u8 { 50 }
+fn default_audio_gain() -> f32 { 1.0 }
+fn default_audio_fps() -> u32 { 25 }
 
 impl SyncConfig {
     pub fn edge_leds(&self) -> crate::color::extractor::EdgeLeds {
