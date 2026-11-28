@@ -464,7 +464,7 @@ fn sender_loop(
             if !blanked_by_screen {
                 log::info!("화면 꺼짐 감지 — LED 끄기");
                 if let Some(d) = conn.as_ref() {
-                    if let Err(e) = d.turn_off() {
+                    if let Err(e) = leds_off(d, lamps_amount) {
                         handle_write_failure(e.as_ref(), &mut conn, &mut link, &mut next_connect_at, &mut usb_reset_tried);
                         continue;
                     }
@@ -654,10 +654,19 @@ fn effect_cfg_changed(a: &config::EffectConfig, b: &config::EffectConfig) -> boo
 }
 
 /// 모드 적용. 성공 시 true, 실패 시 false 반환.
-/// Turn the strip fully off. `turn_off` alone may leave the last streamed
-/// SC frame (screen sync / PC-audio effects) on some firmware, so send an
-/// all-black frame and a black section first.
+/// Turn the strip fully off.
+///
+/// 0x97 is "turnOffLight" on SyncLight firmware, but on DX-Light firmware it
+/// only stops the hardware effect, after which the controller may show its
+/// stored color again. So it is sent FIRST (to stop any effect), and the
+/// strip is then painted black: one black SC frame and a black section. The
+/// controller drops back-to-back section reports, hence the pauses and the
+/// repeated section.
 fn leds_off(conn: &DeviceConnection, lamps_amount: u32) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(e) = conn.turn_off() {
+        log::warn!("0x97 failed: {}", e);
+    }
+    std::thread::sleep(Duration::from_millis(30));
     let n = lamps_amount.clamp(1, 254) as usize;
     let mut data = Vec::with_capacity(n * 5);
     for i in 0..n {
@@ -665,10 +674,10 @@ fn leds_off(conn: &DeviceConnection, lamps_amount: u32) -> Result<(), Box<dyn st
         data.extend_from_slice(&[idx, 0, 0, 0, idx]);
     }
     let _ = conn.set_sync_screen(&data);
-    std::thread::sleep(Duration::from_millis(20));
-    let _ = conn.set_section_led(0, 0, 0, lamps_amount);
-    std::thread::sleep(Duration::from_millis(20));
-    conn.turn_off()
+    std::thread::sleep(Duration::from_millis(30));
+    conn.set_section_led(0, 0, 0, lamps_amount)?;
+    std::thread::sleep(Duration::from_millis(30));
+    conn.set_section_led(0, 0, 0, lamps_amount)
 }
 
 fn apply_mode(conn: &DeviceConnection, effect: &config::EffectConfig, lamps_amount: u32) -> bool {
@@ -705,7 +714,7 @@ fn apply_mode(conn: &DeviceConnection, effect: &config::EffectConfig, lamps_amou
             conn.set_section_led(effect.color_r, effect.color_g, effect.color_b, lamps_amount)
         }
         LedMode::Off => {
-            conn.turn_off()
+            leds_off(conn, lamps_amount)
         }
     };
     match result {
@@ -1051,12 +1060,41 @@ unsafe extern "system" fn shutdown_wnd_proc(
     }
 }
 
+const QUIT_EVENT_NAME: windows::core::PCWSTR = windows::core::w!("Local\\SyncRGB_Quit");
+
+fn create_quit_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+    unsafe {
+        let h = CreateEventW(None, true, false, QUIT_EVENT_NAME).ok()?;
+        let _ = ResetEvent(h); // a stale signal from an earlier run must not quit us
+        Some(h)
+    }
+}
+
+/// Ask the running SyncRGB (tray) to quit; it turns the LEDs off first.
+/// Returns false if no running instance was found.
+pub(crate) fn request_app_quit() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    unsafe {
+        match OpenEventW(EVENT_MODIFY_STATE, false, QUIT_EVENT_NAME) {
+            Ok(h) => {
+                let ok = SetEvent(h).is_ok();
+                let _ = CloseHandle(h);
+                ok
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 fn run_tray(running: Arc<AtomicBool>, active: Arc<AtomicBool>, config_version: Arc<AtomicU32>, locale: &'static gui::Locale) {
     let event_loop = EventLoop::new().expect("이벤트 루프 생성 실패");
     let mut app = TrayApp {
         running, active, config_version,
         config_path: Config::config_path(),
         last_mtime: None, tick_counter: 0,
+        last_poll: Instant::now(), quit_event: create_quit_event(),
         tray: None, toggle_item: None, settings_item: None, reset_item: None, quit_item: None,
         locale,
     };
@@ -1070,6 +1108,9 @@ struct TrayApp {
     config_path: PathBuf,
     last_mtime: Option<SystemTime>,
     tick_counter: u32,
+    last_poll: Instant,
+    /// Named event the settings window sets to ask the app to quit.
+    quit_event: Option<windows::Win32::Foundation::HANDLE>,
     tray: Option<TrayIcon>,
     toggle_item: Option<MenuItem>,
     settings_item: Option<MenuItem>,
@@ -1145,8 +1186,28 @@ impl ApplicationHandler for TrayApp {
             }
         }
 
+        // Wake up regularly: config changes (LED ON/OFF etc.) and quit
+        // requests must be noticed even when no window/tray event arrives.
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(100),
+        ));
+
+        if let Some(h) = self.quit_event {
+            let signalled = unsafe {
+                windows::Win32::System::Threading::WaitForSingleObject(h, 0)
+                    == windows::Win32::Foundation::WAIT_OBJECT_0
+            };
+            if signalled {
+                log::info!("Quit requested from the settings window");
+                self.running.store(false, Ordering::Relaxed);
+                event_loop.exit();
+                return;
+            }
+        }
+
         self.tick_counter += 1;
-        if self.tick_counter % 100 == 0 {
+        if self.last_poll.elapsed() >= Duration::from_millis(300) {
+            self.last_poll = Instant::now();
             if let Ok(meta) = std::fs::metadata(&self.config_path) {
                 if let Ok(mtime) = meta.modified() {
                     if self.last_mtime.map_or(true, |prev| mtime != prev) {

@@ -242,6 +242,9 @@ pub struct AppConfig {
     pub turn_off_on_sleep: bool,
     #[serde(default)]
     pub turn_off_on_black: bool,
+    /// Closing the settings window also quits SyncRGB (and turns the LEDs off).
+    #[serde(default)]
+    pub quit_on_settings_close: bool,
 }
 
 impl Default for AppConfig {
@@ -252,6 +255,7 @@ impl Default for AppConfig {
             language: Language::Auto,
             turn_off_on_sleep: false,
             turn_off_on_black: false,
+            quit_on_settings_close: false,
         }
     }
 }

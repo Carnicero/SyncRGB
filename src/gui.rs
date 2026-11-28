@@ -104,6 +104,9 @@ pub struct Locale {
     pub radial_band: &'static str,
     pub aspect_label: &'static str,
     pub preview_hint: &'static str,
+    pub quit_app: &'static str,
+    pub quit_on_close: &'static str,
+    pub quit_not_running: &'static str,
 }
 
 static KO: Locale = Locale {
@@ -220,6 +223,9 @@ static KO: Locale = Locale {
     radial_band: "읽는 범위 (%)",
     aspect_label: "비율:",
     preview_hint: "미리보기: 파랑 = 캡처 영역, 주황 = 읽는 부분",
+    quit_app: "SyncRGB 종료 (LED 끄기)",
+    quit_on_close: "이 창을 닫으면 SyncRGB도 종료",
+    quit_not_running: "실행 중인 SyncRGB를 찾을 수 없습니다",
 };
 
 static EN: Locale = Locale {
@@ -336,6 +342,9 @@ static EN: Locale = Locale {
     radial_band: "Band read (%)",
     aspect_label: "Ratio:",
     preview_hint: "Preview: blue = capture area, orange = what the LEDs read",
+    quit_app: "Quit SyncRGB (LEDs off)",
+    quit_on_close: "Closing this window also quits SyncRGB",
+    quit_not_running: "No running SyncRGB found",
 };
 
 static PT: Locale = Locale {
@@ -452,6 +461,9 @@ static PT: Locale = Locale {
     radial_band: "Faixa lida (%)",
     aspect_label: "Proporção:",
     preview_hint: "Prévia: azul = área de captura, laranja = o que os LEDs leem",
+    quit_app: "Sair do SyncRGB (apaga os LEDs)",
+    quit_on_close: "Fechar esta janela também encerra o SyncRGB",
+    quit_not_running: "Nenhum SyncRGB em execução encontrado",
 };
 
 pub fn resolve_locale(lang: &crate::config::Language) -> &'static Locale {
@@ -681,6 +693,12 @@ impl SettingsGui {
 // ── eframe 메인 루프 ──
 
 impl eframe::App for SettingsGui {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.config.app.quit_on_settings_close {
+            crate::request_app_quit();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let accent = egui::Color32::from_rgb(0, 180, 255);
         let locale = self.locale;
@@ -1267,6 +1285,20 @@ impl SettingsGui {
             }
             if ui.checkbox(&mut self.config.app.turn_off_on_black, locale.turn_off_on_black).changed() {
                 self.save_and_apply(ui.input(|i| i.time));
+            }
+            if ui.checkbox(&mut self.config.app.quit_on_settings_close, locale.quit_on_close).changed() {
+                self.save_and_apply(ui.input(|i| i.time));
+            }
+            ui.add_space(4.0);
+            let quit = egui::Button::new(egui::RichText::new(locale.quit_app).size(13.0))
+                .fill(egui::Color32::from_rgb(170, 50, 50));
+            if ui.add(quit).clicked() {
+                if crate::request_app_quit() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.status_msg = locale.quit_not_running.into();
+                    self.status_time = ui.input(|i| i.time);
+                }
             }
         });
 
