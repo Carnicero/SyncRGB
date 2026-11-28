@@ -43,6 +43,16 @@ pub struct SyncConfig {
     pub reverse: bool,
     #[serde(default = "default_edge_number")]
     pub edge_number: u8,
+    /// LEDs per strip edge. All 0 = split `lamps_amount` automatically by
+    /// the screen's aspect ratio. `leds_bottom` is used only with 4 edges.
+    #[serde(default)]
+    pub leds_left: u32,
+    #[serde(default)]
+    pub leds_top: u32,
+    #[serde(default)]
+    pub leds_right: u32,
+    #[serde(default)]
+    pub leds_bottom: u32,
 }
 
 /// LED 동작 모드
@@ -170,12 +180,35 @@ fn default_255() -> u8 { 255 }
 fn default_50() -> u8 { 50 }
 
 impl SyncConfig {
+    pub fn edge_leds(&self) -> crate::color::extractor::EdgeLeds {
+        crate::color::extractor::EdgeLeds {
+            left: self.leds_left,
+            top: self.leds_top,
+            right: self.leds_right,
+            bottom: if self.edge_number >= 4 { self.leds_bottom } else { 0 },
+        }
+    }
+
+    /// True when the user set the LED count per edge manually.
+    pub fn has_manual_edges(&self) -> bool {
+        self.edge_leds().total() > 0
+    }
+
     pub fn interval_ms(&self) -> u64 {
         self.speed as u64 + 20
     }
 }
 
 impl Config {
+    /// LEDs actually driven: the per-edge sum when set, else `lamps_amount`.
+    pub fn effective_lamps(&self) -> u32 {
+        if self.sync.has_manual_edges() {
+            self.sync.edge_leds().total().min(254)
+        } else {
+            self.device.lamps_amount
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
         let config: Config = toml::from_str(&content)?;
@@ -263,6 +296,10 @@ impl Default for Config {
                 smoothing: true,
                 reverse: false,
                 edge_number: 3,
+                leds_left: 0,
+                leds_top: 0,
+                leds_right: 0,
+                leds_bottom: 0,
             },
             effect: EffectConfig::default(),
             app: AppConfig::default(),

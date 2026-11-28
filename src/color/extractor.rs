@@ -95,91 +95,124 @@ fn capture_grid(data: &[u8], pitch: u32, width: u32, height: u32, cols: u32, row
     grid
 }
 
-/// 그리드에서 가장자리 색상 추출 (SyncLight: backSideColors)
-/// 검은 가장자리면 한 줄 안쪽 사용
-fn extract_border_colors(
-    grid: &[Rgb],
-    cols: u32,
-    rows: u32,
-    edge_number: u8,
-    reverse: bool,
-) -> Vec<Rgb> {
-    let black_threshold = 10u8;
+/// LED count per strip edge. Order: left, top, right, bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct EdgeLeds {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
 
-    // 상단 행 (1차: row 0, 2차: row 1)
-    let top1: Vec<Rgb> = (0..cols).map(|c| grid[c as usize]).collect();
-    let top2: Vec<Rgb> = if rows > 1 {
-        (0..cols).map(|c| grid[(cols + c) as usize]).collect()
-    } else {
-        top1.clone()
-    };
-    let top = if top1.iter().all(|c| c.is_black(black_threshold)) { &top2 } else { &top1 };
-
-    // 하단 행
-    let bot1: Vec<Rgb> = (0..cols).map(|c| grid[((rows - 1) * cols + c) as usize]).collect();
-    let bot2: Vec<Rgb> = if rows > 2 {
-        (0..cols).map(|c| grid[((rows - 2) * cols + c) as usize]).collect()
-    } else {
-        bot1.clone()
-    };
-    let bottom = if bot1.iter().all(|c| c.is_black(black_threshold)) { &bot2 } else { &bot1 };
-
-    // 좌측 열
-    let left: Vec<Rgb> = (0..rows).map(|r| grid[(r * cols) as usize]).collect();
-    // 우측 열
-    let right: Vec<Rgb> = (0..rows).map(|r| grid[(r * cols + cols - 1) as usize]).collect();
-
-    // SyncLight 순서: left(reversed) → top → right → bottom(if 4 edges)
-    if reverse {
-        let mut colors = Vec::new();
-        let mut r_rev: Vec<Rgb> = right.clone();
-        r_rev.reverse();
-        colors.extend_from_slice(&r_rev);
-
-        let mut t_rev: Vec<Rgb> = top.clone();
-        t_rev.reverse();
-        colors.extend_from_slice(&t_rev);
-
-        let mut l_rev: Vec<Rgb> = left.clone();
-        l_rev.reverse();
-        colors.extend_from_slice(&l_rev);
-
-        if edge_number >= 4 {
-            colors.extend_from_slice(bottom);
-        }
-        colors
-    } else {
-        let mut colors = Vec::new();
-        let mut l_rev = left.clone();
-        l_rev.reverse();
-        colors.extend_from_slice(&l_rev);
-        colors.extend_from_slice(top);
-        colors.extend_from_slice(&right);
-        if edge_number >= 4 {
-            let mut b_rev: Vec<Rgb> = bottom.clone();
-            b_rev.reverse();
-            colors.extend_from_slice(&b_rev);
-        }
-        colors
+impl EdgeLeds {
+    pub fn total(&self) -> u32 {
+        self.left + self.top + self.right + self.bottom
     }
 }
 
-/// 가장자리 색상을 LED 개수에 맞게 보간 매핑
-fn map_to_leds(border_colors: &[Rgb], lamp_count: u32) -> Vec<Rgb> {
-    if border_colors.is_empty() || lamp_count == 0 {
-        return vec![Rgb { r: 0, g: 0, b: 0 }; lamp_count as usize];
+/// Resolve the per-edge LED counts.
+/// - If the user set explicit counts (any non-zero), they are used as-is
+///   (bottom is ignored in 3-edge mode).
+/// - Otherwise `lamp_count` is split in proportion to the screen's physical
+///   edge lengths (width for top/bottom, height for the sides).
+///   The old code split it by *grid cells* (16x9 even on 21:9 screens),
+///   which gave the sides too many LEDs on ultrawide monitors and pushed
+///   colors around the corners.
+pub fn resolve_edges(requested: EdgeLeds, lamp_count: u32, edge_number: u8, width: u32, height: u32) -> EdgeLeds {
+    let four = edge_number >= 4;
+    let mut req = requested;
+    if !four {
+        req.bottom = 0;
     }
+    if req.total() > 0 {
+        return req;
+    }
+    if lamp_count == 0 || width == 0 || height == 0 {
+        return EdgeLeds::default();
+    }
+    let (w, h) = (width as f64, height as f64);
+    let perimeter = 2.0 * h + w + if four { w } else { 0.0 };
+    let side = ((lamp_count as f64) * h / perimeter).round() as u32;
+    let side = side.min(lamp_count / 2);
+    let rest = lamp_count - 2 * side;
+    let (top, bottom) = if four { (rest - rest / 2, rest / 2) } else { (rest, 0) };
+    EdgeLeds { left: side, top, right: side, bottom }
+}
 
-    let src_len = border_colors.len() as f32;
-    let dst_len = lamp_count as f32;
-
-    (0..lamp_count)
+/// Resample one edge (list of cells) to `n` LEDs, by cell center.
+fn resample(cells: &[Rgb], n: u32) -> Vec<Rgb> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if cells.is_empty() {
+        return vec![Rgb { r: 0, g: 0, b: 0 }; n as usize];
+    }
+    let src = cells.len() as f32;
+    (0..n)
         .map(|i| {
-            let src_idx = (i as f32 + 0.5) * src_len / dst_len;
-            let idx = (src_idx as usize).min(border_colors.len() - 1);
-            border_colors[idx]
+            let idx = ((i as f32 + 0.5) * src / n as f32) as usize;
+            cells[idx.min(cells.len() - 1)]
         })
         .collect()
+}
+
+/// Pick the outermost line of cells; if it is all black (letterbox /
+/// pillarbox), use the next line inward. Previously only top/bottom had
+/// this fallback.
+fn pick_line(outer: Vec<Rgb>, inner: Vec<Rgb>, threshold: u8) -> Vec<Rgb> {
+    if outer.iter().all(|c| c.is_black(threshold)) { inner } else { outer }
+}
+
+/// Extract the colors for each LED in physical strip order.
+///
+/// Edges are read in screen coordinates:
+///   top / bottom: left -> right, left / right: top -> bottom.
+///
+/// Strip order:
+///   normal  (starts bottom-left, clockwise):
+///       left (bottom->top), top (left->right), right (top->bottom), [bottom (right->left)]
+///   reverse (starts bottom-right, counter-clockwise):
+///       right (bottom->top), top (right->left), left (top->bottom), [bottom (left->right)]
+///
+/// BUG FIXED: the original reverse branch also reversed the left edge,
+/// so the whole left side came out upside down in "Right -> Left" mode.
+fn extract_led_colors(grid: &[Rgb], cols: u32, rows: u32, edges: EdgeLeds, edge_number: u8, reverse: bool) -> Vec<Rgb> {
+    let th = 10u8;
+    let cell = |c: u32, r: u32| grid[(r * cols + c) as usize];
+    let row = |r: u32| -> Vec<Rgb> { (0..cols).map(|c| cell(c, r)).collect() };
+    let col = |c: u32| -> Vec<Rgb> { (0..rows).map(|r| cell(c, r)).collect() };
+
+    let top = pick_line(row(0), row(1u32.min(rows - 1)), th);
+    let bottom = pick_line(row(rows - 1), row(rows.saturating_sub(2)), th);
+    let left = pick_line(col(0), col(1u32.min(cols - 1)), th);
+    let right = pick_line(col(cols - 1), col(cols.saturating_sub(2)), th);
+
+    let mut top = resample(&top, edges.top);
+    let mut bottom = resample(&bottom, edges.bottom);
+    let mut left = resample(&left, edges.left);
+    let mut right = resample(&right, edges.right);
+
+    let mut out = Vec::with_capacity(edges.total() as usize);
+    if !reverse {
+        left.reverse();
+        out.extend(left);
+        out.extend(top);
+        out.extend(right);
+        if edge_number >= 4 {
+            bottom.reverse();
+            out.extend(bottom);
+        }
+    } else {
+        right.reverse();
+        out.extend(right);
+        top.reverse();
+        out.extend(top);
+        out.extend(left); // already top -> bottom
+        if edge_number >= 4 {
+            out.extend(bottom); // already left -> right
+        }
+    }
+    out
 }
 
 /// 색상 추출기 — SyncLight 호환
@@ -192,6 +225,9 @@ pub struct ColorExtractor {
     light_compression: bool,
     reverse: bool,
     edge_number: u8,
+    edges_requested: EdgeLeds,
+    edges: EdgeLeds,
+    frame_size: (u32, u32),
     history: VecDeque<Vec<(u8, u8, u8)>>,
     smoothing: bool,
 }
@@ -209,10 +245,16 @@ impl ColorExtractor {
         smoothing: bool,
         reverse: bool,
         edge_number: u8,
+        edges_requested: EdgeLeds,
     ) {
-        if self.lamp_count != lamp_count {
+        if self.lamp_count != lamp_count
+            || self.edges_requested != edges_requested
+            || self.edge_number != edge_number
+        {
             self.lamp_count = lamp_count;
-            self.cols = 0; // 그리드 재계산 강제
+            self.edges_requested = edges_requested;
+            self.cols = 0; // force layout/grid recompute
+            self.history.clear(); // LED count may change; old frames would misalign
         }
         self.gamma = gamma;
         self.saturation = saturation;
@@ -231,6 +273,7 @@ impl ColorExtractor {
         smoothing: bool,
         reverse: bool,
         edge_number: u8,
+        edges_requested: EdgeLeds,
     ) -> Self {
         Self {
             cols: 0,
@@ -241,6 +284,9 @@ impl ColorExtractor {
             light_compression,
             reverse,
             edge_number,
+            edges_requested,
+            edges: EdgeLeds::default(),
+            frame_size: (0, 0),
             history: VecDeque::with_capacity(SMOOTHING_FRAMES + 1),
             smoothing,
         }
@@ -248,22 +294,28 @@ impl ColorExtractor {
 
     /// BGRA 프레임 데이터에서 각 LED의 색상 추출 (전체 파이프라인)
     pub fn extract(&mut self, data: &[u8], pitch: u32, width: u32, height: u32) -> Vec<(u8, u8, u8)> {
-        // 1. 그리드 크기 결정 (첫 프레임 또는 해상도 변경 시)
-        if self.cols == 0 {
-            let (c, r) = aspect_grid(width, height);
-            self.cols = c;
-            self.rows = r;
-            log::info!("그리드 크기: {}x{} ({}x{} 해상도)", c, r, width, height);
+        // 1. Layout + grid size (first frame, config change or resolution change)
+        if self.cols == 0 || self.frame_size != (width, height) {
+            self.frame_size = (width, height);
+            self.edges = resolve_edges(self.edges_requested, self.lamp_count, self.edge_number, width, height);
+            // One cell per LED along each edge (at least the old 16x9 grid),
+            // so every LED samples its own stretch of the screen.
+            let (gc, gr) = aspect_grid(width, height);
+            self.cols = gc.max(self.edges.top).max(self.edges.bottom).min(width.max(1));
+            self.rows = gr.max(self.edges.left).max(self.edges.right).min(height.max(1));
+            self.history.clear();
+            log::info!(
+                "LED layout L{} T{} R{} B{} | grid {}x{} ({}x{})",
+                self.edges.left, self.edges.top, self.edges.right, self.edges.bottom,
+                self.cols, self.rows, width, height
+            );
         }
 
-        // 2. 화면 → 그리드 셀 평균 색상
+        // 2. Screen -> grid cell averages
         let grid = capture_grid(data, pitch, width, height, self.cols, self.rows);
 
-        // 3. 가장자리 색상 추출
-        let border = extract_border_colors(&grid, self.cols, self.rows, self.edge_number, self.reverse);
-
-        // 4. LED 개수에 맞게 매핑
-        let mapped = map_to_leds(&border, self.lamp_count);
+        // 3-4. Edge colors, resampled per edge, in strip order
+        let mapped = extract_led_colors(&grid, self.cols, self.rows, self.edges, self.edge_number, self.reverse);
 
         // 5. Raw RGB 반환 — 채도/광량압축/convertToBlack 등은
         //    sender_loop에서 원본 SyncLight 동일 순서로 처리

@@ -152,7 +152,7 @@ fn capture_loop(
     };
 
     let mut extractor = ColorExtractor::new(
-        config.device.lamps_amount,
+        config.effective_lamps(),
         config.capture.sample_width,
         config.sync.gamma,
         config.sync.saturation,
@@ -160,6 +160,7 @@ fn capture_loop(
         config.sync.smoothing,
         config.sync.reverse,
         config.sync.edge_number,
+        config.sync.edge_leds(),
     );
 
     log::info!("캡처 스레드 시작 ({}fps, {}x{})", config.capture.fps, capturer.width, capturer.height);
@@ -185,8 +186,9 @@ fn capture_loop(
             turn_off_on_black = c.app.turn_off_on_black;
             black_threshold_frames = c.capture.fps;
             extractor.update_config(
-                c.device.lamps_amount, c.sync.gamma, c.sync.saturation,
+                c.effective_lamps(), c.sync.gamma, c.sync.saturation,
                 c.sync.light_compression, c.sync.smoothing, c.sync.reverse, c.sync.edge_number,
+                c.sync.edge_leds(),
             );
         }
 
@@ -339,7 +341,7 @@ fn sender_loop(
     let mut effect_cfg = config.effect.clone();
     let mut turn_off_on_sleep = config.app.turn_off_on_sleep;
     let mut turn_off_on_black = config.app.turn_off_on_black;
-    let mut lamps_amount = config.device.lamps_amount;
+    let mut lamps_amount = config.effective_lamps();
 
     let mut conn: Option<DeviceConnection> = None;
     let mut link = LinkState::Absent;
@@ -445,7 +447,7 @@ fn sender_loop(
                 if let Some(d) = conn.as_ref() { let _ = d.set_brightness(brightness); }
             }
 
-            lamps_amount = c.device.lamps_amount;
+            lamps_amount = c.effective_lamps();
 
             turn_off_on_sleep = c.app.turn_off_on_sleep;
             turn_off_on_black = c.app.turn_off_on_black;

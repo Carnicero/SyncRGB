@@ -38,6 +38,12 @@ pub struct Locale {
     pub edges: &'static str,
     pub edges_3: &'static str,
     pub edges_4: &'static str,
+    pub leds_per_edge: &'static str,
+    pub leds_per_edge_hint: &'static str,
+    pub edge_left: &'static str,
+    pub edge_top: &'static str,
+    pub edge_right: &'static str,
+    pub edge_bottom: &'static str,
     pub pattern_hint: &'static str,
     pub effect_speed: &'static str,
     pub sound_source: &'static str,
@@ -104,6 +110,12 @@ static KO: Locale = Locale {
     edges: "변 수:",
     edges_3: "3면 (상/좌/우)",
     edges_4: "4면",
+    leds_per_edge: "변별 LED 개수:",
+    leds_per_edge_hint: "모두 0 = 화면 비율로 자동 분배",
+    edge_left: "좌",
+    edge_top: "상",
+    edge_right: "우",
+    edge_bottom: "하",
     pattern_hint: "패턴을 선택하면 즉시 적용됩니다",
     effect_speed: "효과 속도",
     sound_source: "음악 소스",
@@ -187,6 +199,12 @@ static EN: Locale = Locale {
     edges: "Edges:",
     edges_3: "3 sides (Top/Left/Right)",
     edges_4: "4 sides",
+    leds_per_edge: "LEDs per edge:",
+    leds_per_edge_hint: "All 0 = split automatically by screen aspect ratio",
+    edge_left: "Left",
+    edge_top: "Top",
+    edge_right: "Right",
+    edge_bottom: "Bottom",
     pattern_hint: "Select a pattern to apply instantly",
     effect_speed: "Effect Speed",
     sound_source: "Sound Source",
@@ -649,6 +667,29 @@ impl SettingsGui {
                 if ui.selectable_value(&mut self.config.sync.edge_number, 3, locale.edges_3).changed() { changed = true; }
                 if ui.selectable_value(&mut self.config.sync.edge_number, 4, locale.edges_4).changed() { changed = true; }
             });
+            ui.label(locale.leds_per_edge);
+            ui.horizontal(|ui| {
+                let edge = |ui: &mut egui::Ui, label: &str, v: &mut u32| {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(v).range(0..=254)).changed()
+                };
+                if edge(ui, locale.edge_left, &mut self.config.sync.leds_left) { changed = true; }
+                if edge(ui, locale.edge_top, &mut self.config.sync.leds_top) { changed = true; }
+                if edge(ui, locale.edge_right, &mut self.config.sync.leds_right) { changed = true; }
+                if self.config.sync.edge_number >= 4 {
+                    if edge(ui, locale.edge_bottom, &mut self.config.sync.leds_bottom) { changed = true; }
+                }
+            });
+            let total = self.config.sync.edge_leds().total();
+            if total > 0 {
+                ui.label(egui::RichText::new(format!("= {} LEDs", total)).size(12.0).weak());
+                // Keep the device LED count in step with the per-edge layout.
+                if changed && total <= 254 {
+                    self.config.device.lamps_amount = total;
+                }
+            } else {
+                ui.label(egui::RichText::new(locale.leds_per_edge_hint).size(12.0).weak());
+            }
             if changed { self.save_and_apply(ui.input(|i| i.time)); }
         });
     }
