@@ -205,6 +205,16 @@ fn led_slots(e: EdgeLeds, edge_number: u8, reverse: bool) -> Vec<Slot> {
     out
 }
 
+/// LED positions in strip order, as points on the unit square's border
+/// (x, y in 0..1), for previews.
+pub fn led_border_points(e: EdgeLeds, edge_number: u8, reverse: bool) -> Vec<(f32, f32)> {
+    let unit = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+    led_slots(e, edge_number, reverse)
+        .iter()
+        .map(|s| border_point(unit, s.side, (s.t0 + s.t1) * 0.5))
+        .collect()
+}
+
 /// Point on the border of `r` for side `s` at position `t`.
 fn border_point(r: Rect, s: Side, t: f32) -> (f32, f32) {
     match s {
@@ -486,6 +496,8 @@ pub struct ColorExtractor {
     frame_size: (u32, u32),
     bars: BarDetector,
     history: VecDeque<Vec<Color>>,
+    /// Area analysed in the last frame, normalised (x0, y0, x1, y1).
+    last_area: [f32; 4],
 }
 
 impl ColorExtractor {
@@ -497,7 +509,13 @@ impl ColorExtractor {
             frame_size: (0, 0),
             bars: BarDetector::new(),
             history: VecDeque::with_capacity(SMOOTHING_FRAMES + 1),
+            last_area: [0.0, 0.0, 1.0, 1.0],
         }
+    }
+
+    /// Area analysed in the last frame (after black-bar detection), 0..1.
+    pub fn last_area(&self) -> [f32; 4] {
+        self.last_area
     }
 
     /// Apply new settings (config reload). Layout-affecting changes force a
@@ -540,6 +558,12 @@ impl ColorExtractor {
         if s.auto_bars {
             area = self.bars.update(&f, area);
         }
+        self.last_area = [
+            area.x0 / width as f32,
+            area.y0 / height as f32,
+            area.x1 / width as f32,
+            area.y1 / height as f32,
+        ];
         if area.w() < 4.0 || area.h() < 4.0 {
             return vec![(0, 0, 0); self.slots.len()];
         }

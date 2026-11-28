@@ -3,6 +3,7 @@
 
 mod audio;
 mod audio_fx;
+mod status;
 mod capture;
 mod color;
 mod config;
@@ -142,30 +143,39 @@ fn capture_loop(
     tx: mpsc::SyncSender<Vec<(u8, u8, u8)>>,
     screen_black: Arc<AtomicBool>,
 ) {
-    let mut frame_interval = Duration::from_millis(1000 / config.capture.fps as u64);
-    let mut turn_off_on_black = config.app.turn_off_on_black;
+    use capture::dxgi::{resolve_monitor, MonitorMatch};
+    use status::CaptureState;
 
-    let mut capturer = match ScreenCapture::new(config.capture.monitor) {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("화면 캡처 초기화 실패: {}", e);
-            return;
-        }
-    };
+    let mut frame_interval = Duration::from_millis(1000 / config.capture.fps.max(1) as u64);
+    let mut turn_off_on_black = config.app.turn_off_on_black;
+    let mut monitor_sel = (config.capture.monitor_name.clone(), config.capture.monitor);
+
+    let mut status = status::StatusWriter::create();
+    if status.is_none() {
+        log::warn!("Status shared memory unavailable (no live preview)");
+    }
 
     let mut extractor = ColorExtractor::new(config.extract_settings());
+    let mut capturer: Option<ScreenCapture> = None;
+    let mut matched = MonitorMatch::Exact;
+    // When to try (re)opening the capture next; also re-checked periodically
+    // so a reordered / hot-plugged monitor or a late boot is picked up.
+    let mut next_open_at = Instant::now();
+    let mut next_check_at = Instant::now() + Duration::from_secs(10);
+    let mut open_failures = 0u32;
 
-    log::info!("캡처 스레드 시작 ({}fps, {}x{})", config.capture.fps, capturer.width, capturer.height);
-    let mut local_version = 0u32;
-    // 검정 화면 연속 프레임 카운터 (1초 이상 검정이면 플래그 설정)
+    let mut local_version = config_version.load(Ordering::Relaxed);
     let mut black_frame_count = 0u32;
-    let mut black_threshold_frames = config.capture.fps; // ~1초
-    // 연속 에러 카운터 (누적 시 DXGI 재초기화)
+    let mut black_threshold_frames = config.capture.fps;
     let mut consecutive_errors = 0u32;
-    // 접근 손실(전체화면 독점 게임·보안 데스크톱)은 1초마다 반복된다 — 시작·복구만 남긴다
-    // (2026-10-14 로그: 5시간 동안 19,355회 반복돼 7.5MB)
     let mut access_lost_since: Option<Instant> = None;
     let mut access_lost_reinits = 0u32;
+
+    // Live status / preview
+    let mut last_publish = Instant::now() - Duration::from_secs(1);
+    let mut fps_window_start = Instant::now();
+    let mut fps_frames = 0u32;
+    let mut fps = 0.0f32;
 
     while running.load(Ordering::Relaxed) {
         let frame_start = Instant::now();
@@ -174,18 +184,94 @@ fn capture_loop(
         if current_version != local_version {
             local_version = current_version;
             let c = Config::load_or_default();
-            frame_interval = Duration::from_millis(1000 / c.capture.fps as u64);
+            frame_interval = Duration::from_millis(1000 / c.capture.fps.max(1) as u64);
             turn_off_on_black = c.app.turn_off_on_black;
             black_threshold_frames = c.capture.fps;
             extractor.update_settings(c.extract_settings());
+            let sel = (c.capture.monitor_name.clone(), c.capture.monitor);
+            if sel != monitor_sel {
+                log::info!("Monitor selection changed: {:?}", sel);
+                monitor_sel = sel;
+                capturer = None;
+                next_open_at = Instant::now();
+            }
         }
 
         if !active.load(Ordering::Relaxed) {
+            if let Some(st) = status.as_mut() {
+                let name = capturer.as_ref().map(|c| c.monitor.label()).unwrap_or_default();
+                st.set_state(CaptureState::Idle, &name, "paused");
+            }
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
 
-        match capturer.capture_frame() {
+        // Periodic check: is the selected monitor still the one we capture?
+        // (boot-time reordering, hot-plug, or the configured monitor came back)
+        if capturer.is_some() && Instant::now() >= next_check_at {
+            next_check_at = Instant::now() + Duration::from_secs(if matched == MonitorMatch::Exact { 10 } else { 3 });
+            if let Some((m, how)) = resolve_monitor(&monitor_sel.0, monitor_sel.1) {
+                let cur = &capturer.as_ref().unwrap().monitor;
+                if how != matched || m.device_name != cur.device_name
+                    || m.adapter_index != cur.adapter_index || m.output_index != cur.output_index
+                    || m.width != cur.width || m.height != cur.height
+                {
+                    log::info!("Monitor changed ({} -> {}), reopening", cur.label(), m.label());
+                    capturer = None;
+                    next_open_at = Instant::now();
+                }
+            }
+        }
+
+        // (Re)open the capture.
+        if capturer.is_none() {
+            if Instant::now() < next_open_at {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            match resolve_monitor(&monitor_sel.0, monitor_sel.1) {
+                None => {
+                    open_failures += 1;
+                    if open_failures == 1 || open_failures % 30 == 0 {
+                        log::warn!("No monitor found ({}x), retrying", open_failures);
+                    }
+                    if let Some(st) = status.as_mut() {
+                        st.set_state(CaptureState::Waiting, "", "no monitor found");
+                    }
+                    next_open_at = Instant::now() + Duration::from_secs(2);
+                    continue;
+                }
+                Some((m, how)) => match ScreenCapture::open(&m) {
+                    Ok(c) => {
+                        if open_failures > 0 {
+                            log::info!("Capture opened after {} failed attempts", open_failures);
+                        }
+                        if how == MonitorMatch::FallbackPrimary {
+                            log::warn!("Configured monitor {:?} not found, using {}", monitor_sel, m.label());
+                        }
+                        open_failures = 0;
+                        matched = how;
+                        capturer = Some(c);
+                        consecutive_errors = 0;
+                        next_check_at = Instant::now() + Duration::from_secs(if how == MonitorMatch::Exact { 10 } else { 3 });
+                    }
+                    Err(e) => {
+                        open_failures += 1;
+                        if open_failures == 1 || open_failures % 30 == 0 {
+                            log::warn!("Capture open failed on {} ({}x): {}", m.label(), open_failures, e);
+                        }
+                        if let Some(st) = status.as_mut() {
+                            st.set_state(CaptureState::Waiting, &m.label(), &e.to_string());
+                        }
+                        next_open_at = Instant::now() + Duration::from_secs(2);
+                        continue;
+                    }
+                },
+            }
+        }
+
+        let cap = capturer.as_mut().unwrap();
+        match cap.capture_frame() {
             Ok((data, pitch)) => {
                 consecutive_errors = 0;
                 if let Some(since) = access_lost_since.take() {
@@ -193,7 +279,7 @@ fn capture_loop(
                         since.elapsed().as_secs(), access_lost_reinits);
                     access_lost_reinits = 0;
                 }
-                let colors = extractor.extract(&data, pitch, capturer.width, capturer.height);
+                let colors = extractor.extract(&data, pitch, cap.width, cap.height);
 
                 // 검정 화면 감지: 모든 LED 색상이 거의 검정인지 확인
                 const BLACK_SUM_THRESHOLD: u16 = 15;
@@ -224,31 +310,57 @@ fn capture_loop(
                     black_frame_count = 0;
                 }
 
+                // Live status for the settings window (4x per second).
+                fps_frames += 1;
+                let win = fps_window_start.elapsed();
+                if win >= Duration::from_secs(1) {
+                    fps = fps_frames as f32 / win.as_secs_f32();
+                    fps_frames = 0;
+                    fps_window_start = Instant::now();
+                }
+                if last_publish.elapsed() >= Duration::from_millis(250) {
+                    last_publish = Instant::now();
+                    if let Some(st) = status.as_mut() {
+                        let state = if matched == MonitorMatch::Exact { CaptureState::Ok } else { CaptureState::Fallback };
+                        let msg = if matched == MonitorMatch::Exact { String::new() } else { format!("{:?}", monitor_sel.0) };
+                        st.publish(state, &cap.monitor.label(), &msg, &data, pitch, cap.width, cap.height,
+                                   fps, extractor.last_area(), &colors);
+                    }
+                }
+
                 let _ = tx.try_send(colors);
             }
-            Err(CaptureError::Timeout) => {}
+            Err(CaptureError::Timeout) => {
+                // No screen change: nothing new to send. Keep the fps honest.
+                if fps_window_start.elapsed() >= Duration::from_secs(1) {
+                    fps = fps_frames as f32 / fps_window_start.elapsed().as_secs_f32();
+                    fps_frames = 0;
+                    fps_window_start = Instant::now();
+                }
+            }
             Err(CaptureError::AccessLost) => {
+                // Secure desktop (login/UAC), full-screen exclusive app, mode change,
+                // driver reset... Re-create everything (device included) once a second.
                 if access_lost_since.is_none() {
                     log::warn!("Desktop Duplication 접근 손실 — 복구될 때까지 1초 간격 재초기화");
                     access_lost_since = Some(Instant::now());
                 }
-                std::thread::sleep(Duration::from_secs(1));
                 access_lost_reinits += 1;
-                if let Err(e) = capturer.reinitialize(Config::load_or_default().capture.monitor) {
-                    if access_lost_reinits == 1 || access_lost_reinits % 300 == 0 {
-                        log::error!("재초기화 실패 ({}회): {}", access_lost_reinits, e);
-                    }
-                }
+                capturer = None;
+                next_open_at = Instant::now() + Duration::from_secs(1);
+                continue;
             }
             Err(e) => {
                 consecutive_errors += 1;
-                log::error!("캡처 오류: {}", e);
+                if consecutive_errors == 1 || consecutive_errors % 30 == 0 {
+                    log::error!("캡처 오류 ({}회): {}", consecutive_errors, e);
+                }
                 if consecutive_errors >= 30 {
-                    log::warn!("연속 오류 {}회 — DXGI 재초기화 시도", consecutive_errors);
+                    log::warn!("연속 오류 {}회 — 캡처 재생성", consecutive_errors);
                     consecutive_errors = 0;
-                    if let Err(e) = capturer.reinitialize(Config::load_or_default().capture.monitor) {
-                        log::error!("재초기화 실패: {}", e);
-                    }
+                    capturer = None;
+                    next_open_at = Instant::now() + Duration::from_millis(500);
+                    continue;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }

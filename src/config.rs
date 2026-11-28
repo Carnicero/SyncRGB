@@ -23,8 +23,12 @@ pub struct DeviceConfig {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct CaptureConfig {
     pub fps: u32,
+    /// Legacy: monitor position in the list (used when monitor_name is empty).
     pub monitor: u32,
     pub sample_width: u32,
+    /// Monitor GDI device name, e.g. `\\.\DISPLAY1`. Empty = use `monitor`.
+    #[serde(default)]
+    pub monitor_name: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -435,6 +439,7 @@ impl Default for Config {
                 fps: 30,
                 monitor: 0,
                 sample_width: 50,
+                monitor_name: String::new(),
             },
             sync: SyncConfig {
                 speed: 0,

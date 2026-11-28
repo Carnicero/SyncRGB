@@ -107,6 +107,15 @@ pub struct Locale {
     pub quit_app: &'static str,
     pub quit_on_close: &'static str,
     pub quit_not_running: &'static str,
+    pub live_section: &'static str,
+    pub st_ok: &'static str,
+    pub st_fallback: &'static str,
+    pub st_waiting: &'static str,
+    pub st_idle: &'static str,
+    pub st_starting: &'static str,
+    pub st_not_running: &'static str,
+    pub monitor_primary: &'static str,
+    pub monitor_missing: &'static str,
 }
 
 static KO: Locale = Locale {
@@ -226,6 +235,15 @@ static KO: Locale = Locale {
     quit_app: "SyncRGB 종료 (LED 끄기)",
     quit_on_close: "이 창을 닫으면 SyncRGB도 종료",
     quit_not_running: "실행 중인 SyncRGB를 찾을 수 없습니다",
+    live_section: "실시간 미리보기",
+    st_ok: "캡처 중",
+    st_fallback: "설정한 모니터를 찾을 수 없어 주 모니터를 사용 중",
+    st_waiting: "화면을 기다리는 중… (2초마다 재시도)",
+    st_idle: "일시정지됨",
+    st_starting: "시작 중…",
+    st_not_running: "SyncRGB가 실행 중이 아닙니다",
+    monitor_primary: "주 모니터",
+    monitor_missing: "연결되지 않음",
 };
 
 static EN: Locale = Locale {
@@ -345,6 +363,15 @@ static EN: Locale = Locale {
     quit_app: "Quit SyncRGB (LEDs off)",
     quit_on_close: "Closing this window also quits SyncRGB",
     quit_not_running: "No running SyncRGB found",
+    live_section: "Live Preview",
+    st_ok: "Capturing",
+    st_fallback: "Selected monitor not found — using the primary monitor",
+    st_waiting: "Waiting for the screen… (retrying every 2 s)",
+    st_idle: "Paused",
+    st_starting: "Starting…",
+    st_not_running: "SyncRGB is not running",
+    monitor_primary: "primary",
+    monitor_missing: "not connected",
 };
 
 static PT: Locale = Locale {
@@ -464,6 +491,15 @@ static PT: Locale = Locale {
     quit_app: "Sair do SyncRGB (apaga os LEDs)",
     quit_on_close: "Fechar esta janela também encerra o SyncRGB",
     quit_not_running: "Nenhum SyncRGB em execução encontrado",
+    live_section: "Pré-visualização ao vivo",
+    st_ok: "Capturando",
+    st_fallback: "Monitor selecionado não encontrado — usando o principal",
+    st_waiting: "Aguardando a tela… (nova tentativa a cada 2 s)",
+    st_idle: "Pausado",
+    st_starting: "Iniciando…",
+    st_not_running: "O SyncRGB não está em execução",
+    monitor_primary: "principal",
+    monitor_missing: "não conectado",
 };
 
 pub fn resolve_locale(lang: &crate::config::Language) -> &'static Locale {
@@ -658,6 +694,12 @@ struct SettingsGui {
     locale: &'static Locale,
     /// Output devices for the "Computer" sound source (None = not loaded yet).
     audio_devices: Option<Vec<crate::audio::OutputDevice>>,
+    /// Monitors for the picker (None = not loaded yet).
+    monitors: Option<Vec<crate::capture::dxgi::MonitorInfo>>,
+    /// Live status from the running app, refreshed ~4x/s.
+    live: Option<crate::status::Snapshot>,
+    live_read_at: f64,
+    live_tex: Option<egui::TextureHandle>,
 }
 
 impl SettingsGui {
@@ -672,6 +714,10 @@ impl SettingsGui {
             show_settings: false,
             locale,
             audio_devices: None,
+            monitors: None,
+            live: None,
+            live_read_at: -1.0,
+            live_tex: None,
         }
     }
 
@@ -846,6 +892,8 @@ impl SettingsGui {
     fn draw_sync_tab(&mut self, ui: &mut egui::Ui) {
         let locale = self.locale;
         ui.add_space(4.0);
+
+        self.draw_live_preview(ui);
 
         section(ui, locale.sync_speed, |ui| {
             ui.horizontal(|ui| {
@@ -1037,6 +1085,87 @@ impl SettingsGui {
         });
     }
 
+    /// What the running app is capturing: monitor, state, fps, a thumbnail
+    /// with the analysed area, and the LED colors around it.
+    fn draw_live_preview(&mut self, ui: &mut egui::Ui) {
+        let locale = self.locale;
+        let now = ui.input(|i| i.time);
+        if now - self.live_read_at >= 0.25 || self.live_read_at < 0.0 {
+            self.live_read_at = now;
+            self.live = crate::status::read();
+            if let Some(ref snap) = self.live {
+                if snap.preview_w > 0 && snap.preview_h > 0 && snap.pixels.len() == snap.preview_w * snap.preview_h * 3 {
+                    let img = egui::ColorImage::from_rgb([snap.preview_w, snap.preview_h], &snap.pixels);
+                    match self.live_tex.as_mut() {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => self.live_tex = Some(ui.ctx().load_texture("live_preview", img, egui::TextureOptions::LINEAR)),
+                    }
+                }
+            }
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+
+        section(ui, locale.live_section, |ui| {
+            use crate::status::CaptureState;
+            let warn = egui::Color32::from_rgb(230, 160, 40);
+            let ok = egui::Color32::from_rgb(80, 220, 80);
+            let Some(snap) = self.live.as_ref() else {
+                ui.colored_label(warn, locale.st_not_running);
+                return;
+            };
+            let (text, color) = match snap.state {
+                CaptureState::Ok => (locale.st_ok, ok),
+                CaptureState::Fallback => (locale.st_fallback, warn),
+                CaptureState::Waiting => (locale.st_waiting, warn),
+                CaptureState::Idle => (locale.st_idle, egui::Color32::GRAY),
+                CaptureState::Starting => (locale.st_starting, egui::Color32::GRAY),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(color, "●");
+                ui.label(egui::RichText::new(text).strong());
+                if !snap.monitor.is_empty() {
+                    ui.label(format!("— {}", snap.monitor));
+                }
+                if snap.state == CaptureState::Ok || snap.state == CaptureState::Fallback {
+                    ui.label(egui::RichText::new(format!("{:.0} fps", snap.fps)).weak());
+                }
+            });
+            if snap.state == CaptureState::Waiting && !snap.message.is_empty() {
+                ui.label(egui::RichText::new(&snap.message).size(11.0).weak());
+            }
+
+            let Some(tex) = self.live_tex.as_ref() else { return };
+            if snap.preview_w == 0 { return; }
+            // Image with a margin around it for the LED ring.
+            let margin = 10.0;
+            let max_w = ui.available_width().min(420.0) - 2.0 * margin;
+            let aspect = snap.preview_w as f32 / snap.preview_h as f32;
+            let img_size = egui::vec2(max_w, max_w / aspect);
+            let (resp, painter) = ui.allocate_painter(img_size + egui::vec2(2.0 * margin, 2.0 * margin), egui::Sense::hover());
+            let img = egui::Rect::from_min_size(resp.rect.min + egui::vec2(margin, margin), img_size);
+            painter.image(tex.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+
+            // Analysed area (after capture area + black-bar detection).
+            let a = snap.area;
+            let area = egui::Rect::from_min_max(
+                img.min + egui::vec2(a[0] * img.width(), a[1] * img.height()),
+                img.min + egui::vec2(a[2] * img.width(), a[3] * img.height()),
+            );
+            painter.rect_stroke(area, 0.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(70, 140, 255)));
+
+            // LED colors around the picture, at their positions on the strip.
+            let s = self.config.extract_settings();
+            let edges = crate::color::extractor::resolve_edges(s.edges, s.lamp_count, s.edge_number, snap.width, snap.height);
+            let points = crate::color::extractor::led_border_points(edges, s.edge_number, s.reverse);
+            let outer = img.expand(margin * 0.5);
+            for (i, (x, y)) in points.iter().enumerate() {
+                let Some(&(r, g, b)) = snap.leds.get(i) else { break };
+                let p = egui::pos2(outer.min.x + x * outer.width(), outer.min.y + y * outer.height());
+                painter.circle_filled(p, 3.5, egui::Color32::from_rgb(r, g, b));
+            }
+        });
+    }
+
     fn draw_dynamic_tab(&mut self, ui: &mut egui::Ui) {
         let locale = self.locale;
         ui.add_space(4.0);
@@ -1201,7 +1330,7 @@ impl SettingsGui {
                         && self.config.effect.color_b == b;
                     if resp.hovered() || is_sel {
                         let sc = if is_sel { egui::Color32::from_rgb(0, 180, 255) } else { egui::Color32::WHITE };
-                        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(2.0, sc));
+                        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(2.0_f32, sc));
                     }
                     if resp.clicked() {
                         self.config.effect.color_r = r;
@@ -1253,7 +1382,40 @@ impl SettingsGui {
                 });
             ui.horizontal(|ui| {
                 ui.label(locale.monitor_label);
-                ui.add(egui::DragValue::new(&mut self.config.capture.monitor).range(0..=4));
+                if self.monitors.is_none() {
+                    self.monitors = Some(crate::capture::dxgi::list_monitors());
+                }
+                let monitors = self.monitors.clone().unwrap_or_default();
+                let label = |m: &crate::capture::dxgi::MonitorInfo| {
+                    if m.primary { format!("{} — {}", m.label(), locale.monitor_primary) } else { m.label() }
+                };
+                let cap = &mut self.config.capture;
+                // Current selection: by name, else legacy index.
+                let current = if cap.monitor_name.is_empty() {
+                    monitors.get(cap.monitor as usize).map(|m| m.device_name.clone()).unwrap_or_default()
+                } else {
+                    cap.monitor_name.clone()
+                };
+                let selected_text = monitors
+                    .iter()
+                    .find(|m| m.device_name.eq_ignore_ascii_case(&current))
+                    .map(|m| label(m))
+                    .unwrap_or_else(|| format!("{} ({})", current.trim_start_matches(r"\\.\"), locale.monitor_missing));
+                egui::ComboBox::from_id_salt("monitor_pick")
+                    .selected_text(selected_text)
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for (i, m) in monitors.iter().enumerate() {
+                            let sel = m.device_name.eq_ignore_ascii_case(&current);
+                            if ui.selectable_label(sel, label(m)).clicked() {
+                                cap.monitor_name = m.device_name.clone();
+                                cap.monitor = i as u32;
+                            }
+                        }
+                    });
+                if ui.button(locale.audio_device_refresh).clicked() {
+                    self.monitors = Some(crate::capture::dxgi::list_monitors());
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(locale.capture_fps);
@@ -1337,7 +1499,7 @@ fn effect_button(ui: &mut egui::Ui, name: &str, color: egui::Color32, selected: 
 
     ui.painter().rect_filled(rect, 8.0, bg);
     if selected {
-        ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(2.0, color));
+        ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(2.0_f32, color));
     }
 
     // 상단 색상 바

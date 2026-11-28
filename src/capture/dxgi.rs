@@ -1,30 +1,174 @@
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
+/// A monitor attached to the desktop, on any GPU.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    pub adapter_index: u32,
+    pub output_index: u32,
+    /// GDI device name, e.g. `\\.\DISPLAY1` (stable id used in the config).
+    pub device_name: String,
+    /// Monitor model from EDID, e.g. "LG ULTRAWIDE" (may be empty).
+    pub friendly_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+impl MonitorInfo {
+    /// "LG ULTRAWIDE (3440x1440)" or "DISPLAY1 (1920x1080)".
+    pub fn label(&self) -> String {
+        let short = self.device_name.trim_start_matches(r"\\.\").to_string();
+        let name = if self.friendly_name.is_empty() { short } else { self.friendly_name.clone() };
+        format!("{} ({}x{})", name, self.width, self.height)
+    }
+}
+
+fn wide_to_string(w: &[u16]) -> String {
+    let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..end])
+}
+
+/// GDI device name -> monitor friendly name, via the Display Config API.
+fn friendly_names() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+            return out;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None)
+            != ERROR_SUCCESS
+        {
+            return out;
+        }
+        for p in paths.iter().take(np as usize) {
+            let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            src.header.adapterId = p.sourceInfo.adapterId;
+            src.header.id = p.sourceInfo.id;
+            let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            tgt.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            tgt.header.adapterId = p.targetInfo.adapterId;
+            tgt.header.id = p.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut src.header) == 0 && DisplayConfigGetDeviceInfo(&mut tgt.header) == 0 {
+                out.push((wide_to_string(&src.viewGdiDeviceName), wide_to_string(&tgt.monitorFriendlyDeviceName)));
+            }
+        }
+    }
+    out
+}
+
+/// All monitors attached to the desktop, on every adapter.
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let names = friendly_names();
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
+        let mut a = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(a) {
+            let mut o = 0;
+            while let Ok(output) = adapter.EnumOutputs(o) {
+                if let Ok(desc) = output.GetDesc() {
+                    if desc.AttachedToDesktop.as_bool() {
+                        let r = desc.DesktopCoordinates;
+                        let device_name = wide_to_string(&desc.DeviceName);
+                        let friendly_name = names
+                            .iter()
+                            .find(|(gdi, _)| gdi.eq_ignore_ascii_case(&device_name))
+                            .map(|(_, f)| f.clone())
+                            .unwrap_or_default();
+                        out.push(MonitorInfo {
+                            adapter_index: a,
+                            output_index: o,
+                            device_name,
+                            friendly_name,
+                            width: (r.right - r.left) as u32,
+                            height: (r.bottom - r.top) as u32,
+                            primary: r.left == 0 && r.top == 0,
+                        });
+                    }
+                }
+                o += 1;
+            }
+            a += 1;
+        }
+    }
+    out
+}
+
+/// How the configured monitor was resolved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MonitorMatch {
+    /// The configured monitor.
+    Exact,
+    /// Configured monitor not found; using the primary one instead.
+    FallbackPrimary,
+}
+
+/// Pick the monitor: by device name if set, else by the legacy index
+/// (position in the list); if not found, the primary monitor.
+pub fn resolve_monitor(device_name: &str, legacy_index: u32) -> Option<(MonitorInfo, MonitorMatch)> {
+    let monitors = list_monitors();
+    let found = if !device_name.is_empty() {
+        monitors.iter().find(|m| m.device_name.eq_ignore_ascii_case(device_name))
+    } else {
+        monitors.get(legacy_index as usize)
+    };
+    if let Some(m) = found {
+        return Some((m.clone(), MonitorMatch::Exact));
+    }
+    monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first())
+        .map(|m| (m.clone(), MonitorMatch::FallbackPrimary))
+}
+
 /// DXGI Desktop Duplication을 통한 화면 캡처
 pub struct ScreenCapture {
+    #[allow(dead_code)]
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
+    pub monitor: MonitorInfo,
 }
 
 impl ScreenCapture {
-    /// 지정된 모니터의 Desktop Duplication 초기화
-    pub fn new(monitor_index: u32) -> Result<Self, Box<dyn std::error::Error>> {
+    /// Open Desktop Duplication on `monitor` (creates the D3D device on the
+    /// monitor's own adapter, so monitors on any GPU work).
+    pub fn open(monitor: &MonitorInfo) -> Result<Self, Box<dyn std::error::Error>> {
         unsafe {
-            // D3D11 디바이스 생성
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let adapter = factory.EnumAdapters1(monitor.adapter_index)?;
+            let output = adapter.EnumOutputs(monitor.output_index)?;
+            let desc = output.GetDesc()?;
+            if !wide_to_string(&desc.DeviceName).eq_ignore_ascii_case(&monitor.device_name) {
+                return Err("monitor list changed".into());
+            }
+
             let mut device = None;
             let mut context = None;
-
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
                 None,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -33,55 +177,33 @@ impl ScreenCapture {
                 None,
                 Some(&mut context),
             )?;
-
             let device = device.ok_or("D3D11 디바이스 생성 실패")?;
             let context = context.ok_or("D3D11 컨텍스트 생성 실패")?;
 
-            // DXGI 어댑터 → 출력(모니터) 가져오기
-            let dxgi_device: IDXGIDevice = device.cast()?;
-            let adapter: IDXGIAdapter = dxgi_device.GetParent()?;
-            let output: IDXGIOutput = adapter.EnumOutputs(monitor_index)?;
             let output1: IDXGIOutput1 = output.cast()?;
-
-            // Desktop Duplication 생성
             let duplication = output1.DuplicateOutput(&device)?;
 
-            // 출력 해상도 가져오기
-            let desc = output.GetDesc()?;
             let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
             let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
 
-            log::info!("화면 캡처 초기화: {}x{} (모니터 #{})", width, height, monitor_index);
-
-            // Staging 텍스처 (GPU → CPU 복사용)
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                 MiscFlags: 0,
             };
-
             let mut staging = None;
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
             let staging = staging.ok_or("Staging 텍스처 생성 실패")?;
 
-            Ok(Self {
-                device,
-                context,
-                duplication,
-                staging,
-                width,
-                height,
-            })
+            log::info!("화면 캡처 초기화: {} {}x{}", monitor.label(), width, height);
+            Ok(Self { device, context, duplication, staging, width, height, monitor: monitor.clone() })
         }
     }
 
@@ -143,49 +265,6 @@ impl ScreenCapture {
             let _ = self.duplication.ReleaseFrame();
 
             Ok((data, pitch))
-        }
-    }
-
-    /// Desktop Duplication 재초기화 (AccessLost 시)
-    /// 해상도 변경도 감지하여 staging 텍스처 재생성
-    pub fn reinitialize(&mut self, monitor_index: u32) -> Result<(), Box<dyn std::error::Error>> {
-        unsafe {
-            let dxgi_device: IDXGIDevice = self.device.cast()?;
-            let adapter: IDXGIAdapter = dxgi_device.GetParent()?;
-            let output: IDXGIOutput = adapter.EnumOutputs(monitor_index)?;
-            let output1: IDXGIOutput1 = output.cast()?;
-            self.duplication = output1.DuplicateOutput(&self.device)?;
-
-            // 해상도 변경 감지 → staging 텍스처 재생성
-            let desc = output.GetDesc()?;
-            let new_width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
-            let new_height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
-
-            if new_width != self.width || new_height != self.height {
-                log::info!("해상도 변경 감지: {}x{} → {}x{}", self.width, self.height, new_width, new_height);
-                self.width = new_width;
-                self.height = new_height;
-
-                let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: new_width,
-                    Height: new_height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-
-                let mut staging = None;
-                self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-                self.staging = staging.ok_or("Staging 텍스처 재생성 실패")?;
-            }
-
-            log::debug!("Desktop Duplication 재초기화 완료 ({}x{})", self.width, self.height);
-            Ok(())
         }
     }
 }
