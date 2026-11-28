@@ -192,6 +192,7 @@ impl DeviceConnection {
     }
 
     /// 컴퓨터 리듬 전송 (effectIndex + volume 0-100) — 응답 대기 없이 빠르게
+    #[allow(dead_code)]
     pub fn set_computer_rhythm(&self, effect_index: u8, volume: u8) -> Result<(), Box<dyn std::error::Error>> {
         let packet = protocol::set_computer_rhythm(effect_index, volume);
         self.write_without_response(&packet)

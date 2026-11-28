@@ -18,6 +18,7 @@ mod action {
     pub const SET_BRIGHTNESS: u8 = 135;    // 0x87
     pub const SET_DYNAMIC_SPEED: u8 = 138;     // 0x8A
     pub const TURN_OFF_LIGHT: u8 = 151;        // 0x97
+    #[allow(dead_code)]
     pub const SET_COMPUTER_RHYTHM: u8 = 152;   // 0x98
 }
 
@@ -158,6 +159,7 @@ pub fn turn_off_light() -> Vec<u8> {
 
 /// 컴퓨터 리듬 (setComputerRhythm = 0x98)
 /// 8바이트: "RB" + 8 + sid + 152 + effectIndex + volume(0-100) + checksum
+#[allow(dead_code)] // firmware ignored it on tested hardware; kept for reference
 pub fn set_computer_rhythm(effect_index: u8, volume: u8) -> Vec<u8> {
     build_rb_packet(action::SET_COMPUTER_RHYTHM, &[effect_index, volume.min(100)])
 }

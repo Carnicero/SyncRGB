@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod audio_fx;
 mod capture;
 mod color;
 mod config;
@@ -356,6 +357,7 @@ fn sender_loop(
     // 컴퓨터 리듬용 오디오 미터 (필요 시 초기화)
     let mut audio_meter: Option<audio::AudioMeter> = None;
     let mut audio_retry_at = Instant::now();
+    let mut audio_fx = audio_fx::AudioFx::new();
     // 소프트웨어 효과 타이머
     let mut soft_tick: f64 = 0.0;
 
@@ -546,8 +548,18 @@ fn sender_loop(
                 }
             }
             if let Some(ref mut meter) = audio_meter {
-                let vol = meter.peak_volume();
-                if let Err(e) = d.set_computer_rhythm(effect_cfg.sound_index, vol) {
+                // Render the effect on the PC and stream it LED by LED (SC),
+                // like screen sync. The firmware rhythm mode would use the
+                // controller's microphone instead of the PC audio.
+                audio_fx.update(meter.peak_volume());
+                let frame = audio_fx.render(effect_cfg.sound_index, lamps_amount as usize);
+                let mut data = Vec::with_capacity(frame.len() * 5);
+                for (i, &(r, g, b)) in frame.iter().enumerate() {
+                    let idx = (i + 1) as u8;
+                    let m = wire_map.apply(r, g, b);
+                    data.extend_from_slice(&[idx, m[0], m[1], m[2], idx]);
+                }
+                if let Err(e) = d.set_sync_screen(&data) {
                     handle_write_failure(e.as_ref(), &mut conn, &mut link, &mut next_connect_at, &mut usb_reset_tried);
                     continue;
                 }
@@ -641,6 +653,7 @@ fn effect_cfg_changed(a: &config::EffectConfig, b: &config::EffectConfig) -> boo
         || a.effect_speed != b.effect_speed
         || a.rhythm_source != b.rhythm_source
         || a.soft_effect != b.soft_effect
+        || a.audio_device != b.audio_device
 }
 
 /// 모드 적용. 성공 시 true, 실패 시 false 반환.
@@ -660,6 +673,12 @@ fn apply_mode(conn: &DeviceConnection, effect: &config::EffectConfig, lamps_amou
             }
             std::thread::sleep(Duration::from_millis(80));
             conn.set_dynamic_speed(effect.effect_speed)
+        }
+        LedMode::Sound if effect.rhythm_source == RhythmSource::Computer => {
+            // PC audio: effects are rendered by sender_loop and streamed as SC
+            // frames. Do NOT enable the firmware rhythm mode, which listens to
+            // the controller's microphone.
+            conn.set_section_led(0, 0, 0, lamps_amount)
         }
         LedMode::Sound => {
             // 원본 흐름: setSectionLED → setLedEffect(3=음악, index)
